@@ -9,6 +9,7 @@
 #include "app_settings.h"
 #include "music_service.h"
 #include "music_net.h"
+#include "calendar_service.h"
 #include "vu_motion.h"
 #include "board.h"
 #include "esp_chip_info.h"
@@ -33,6 +34,8 @@ static int64_t s_last_log_us;
 
 static void log_system_info(void)
 {
+    ESP_LOGI(TAG, "BOOT reset_reason=%d uptime_ms=%" PRId64,
+             (int)esp_reset_reason(), esp_timer_get_time() / 1000);
     esp_chip_info_t chip;
     esp_chip_info(&chip);
     uint32_t flash_size = 0;
@@ -160,6 +163,7 @@ static void log_levels_forever(void)
 {
     char bar[41];
     uint64_t last_blocks = 0;
+    int64_t last_health = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(200));
         audio_in_status_t st = audio_in_status();
@@ -172,6 +176,16 @@ static void log_levels_forever(void)
                  st.level.rms_dbfs, st.level.peak_dbfs, bar, st.other.rms_dbfs,
                  (unsigned long long)(st.block_count - last_blocks), (unsigned long)st.read_errors);
         last_blocks = st.block_count;
+        int64_t now = esp_timer_get_time();
+        if (now - last_health >= 30000000) {
+            last_health = now;
+            ESP_LOGI(TAG, "HEALTH uptime_ms=%" PRId64 " internal=%u dma=%u dma_largest=%u minimum_internal=%u",
+                     now / 1000,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
 #if CONFIG_MUSIC_DISPLAY_PCM_DUMP
         static int ticks;
         if (++ticks % 50 == 0) {   // every 10 s
@@ -187,9 +201,11 @@ void app_main(void)
 
     esp_err_t settings_err=app_settings_init();
     if(settings_err!=ESP_OK)ESP_LOGW(TAG,"Settings initialization: %s",esp_err_to_name(settings_err));
+    app_settings_record_boot();
     app_settings_start_provisioning();
     music_service_start();
     music_net_start();
+    calendar_service_start();
 
     board_display_t display;
     ESP_ERROR_CHECK(board_display_start(&display));

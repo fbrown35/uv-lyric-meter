@@ -14,7 +14,7 @@ try:
 except Exception:
     raise SystemExit('Private configuration is missing or invalid. Values withheld.')
 port = open_device()
-port.write(('PROVISION ' + json.dumps(values,ensure_ascii=True) + '\n').encode()); port.flush()
+port.write(('PROVISION ' + json.dumps({k: values[k] for k in ('wifi_ssid','wifi_password','audd_token')},ensure_ascii=True) + '\n').encode()); port.flush()
 end=time.time()+12
 pending=b''
 while time.time()<end:

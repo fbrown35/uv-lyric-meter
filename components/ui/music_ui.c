@@ -12,6 +12,10 @@
 #include "ui_font.h"
 #include "vu_motion.h"
 #include "vinyl.h"
+#include "calendar_service.h"
+#include "silence_timer.h"
+#include "sdkconfig.h"
+#include <time.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +27,10 @@ static lv_obj_t *recognize_button, *art_tile, *hit_area, *chrome[32];
 static unsigned chrome_count;
 static bool idle_hidden, fading_out, wake_gesture;
 static int64_t last_activity, fade_deadline, ignore_actions_until;
+#define SLEEP_AFTER_US ((int64_t)CONFIG_MUSIC_DISPLAY_SLEEP_AFTER_S * 1000000)
+static bool sleeping;
+static silence_timer_t sleep_silence; // ignores brief noises, unlike the LP timer
+static int64_t sleep_snooze_until, sleep_refresh_at, sleep_clock_at;
 static void chrome_opacity(void *object, int32_t value) {
   lv_obj_set_style_opa(object, value, 0);
 }
@@ -54,6 +62,13 @@ static void activity(lv_event_t *event) {
   if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING ||
       code == LV_EVENT_RELEASED) {
     last_activity = esp_timer_get_time();
+    if (code == LV_EVENT_PRESSED && sleeping) {
+      // Touch wakes the music screen for another sleep period; the waking
+      // touch itself must not trigger a button underneath.
+      sleep_snooze_until = last_activity + SLEEP_AFTER_US;
+      wake_gesture = true;
+      ignore_actions_until = last_activity + 150000;
+    }
     if (code == LV_EVENT_PRESSED)
       wake_chrome();
   }
@@ -346,6 +361,90 @@ static void lyric_label(int index, int x, int y, int width, int size) {
     lv_obj_set_style_text_color(lyrics_labels[index], lv_color_hex(0x7C91A3),
                                 0);
 }
+// Calendar sleep screen: shown after CONFIG_MUSIC_DISPLAY_SLEEP_AFTER_S of
+// silence, left again as soon as sound returns (or on touch).
+static lv_obj_t *clock_label, *date_label, *agenda;
+static uint32_t agenda_generation = UINT32_MAX;
+static int agenda_state = -1;
+static void sleep_clock(void) {
+  time_t now = time(NULL);
+  struct tm t;
+  localtime_r(&now, &t);
+  static const char *days[] = {"일", "월", "화", "수", "목", "금", "토"};
+  char text[64];
+  if (t.tm_year + 1900 < 2025) { // SNTP not ready yet
+    set_text(clock_label, "--:--");
+    set_text(date_label, "시간 동기화 중…");
+    return;
+  }
+  snprintf(text, sizeof(text), "%02d:%02d", t.tm_hour, t.tm_min);
+  set_text(clock_label, text);
+  snprintf(text, sizeof(text), "%d월 %d일 %s요일", t.tm_mon + 1, t.tm_mday,
+           days[t.tm_wday]);
+  set_text(date_label, text);
+}
+static void sleep_agenda(void) {
+  calendar_today_t cal;
+  calendar_service_get(&cal);
+  time_t now = time(NULL);
+  bool stale = cal.loaded && (now < cal.day_start || now >= cal.day_start + 86400);
+  int state = !cal.configured ? 0 : !cal.loaded ? 1 : stale ? 2 : 3;
+  if (state == agenda_state && cal.generation == agenda_generation)
+    return;
+  agenda_state = state;
+  agenda_generation = cal.generation;
+  if (stale)
+    calendar_service_refresh(); // the day changed while sleeping
+  lv_obj_clean(agenda);
+  lv_obj_t *head = label(agenda, "오늘 일정", 32, 0, 0, 640);
+  lv_obj_set_style_text_color(head, lv_color_hex(0x8FA3B8), 0);
+  if (state < 3 || cal.count == 0) {
+    lv_obj_t *l = label(agenda,
+                        state == 0   ? "캘린더가 설정되지 않았어요"
+                        : state != 3 ? "일정을 불러오는 중…"
+                                     : "오늘 남은 일정이 없어요",
+                        24, 0, 60, 640);
+    lv_obj_set_style_text_color(l, lv_color_hex(0x6F8296), 0);
+    return;
+  }
+  int y = 60;
+  for (int i = 0; i < cal.count && y < 600; i++, y += 56) {
+    const ical_event_t *e = &cal.events[i];
+    char when[32];
+    if (e->all_day) {
+      snprintf(when, sizeof(when), "종일");
+    } else {
+      time_t start = (time_t)e->start;
+      struct tm t;
+      localtime_r(&start, &t);
+      if (e->start < cal.day_start)
+        snprintf(when, sizeof(when), "어제부터");
+      else
+        snprintf(when, sizeof(when), "%02d:%02d", t.tm_hour, t.tm_min);
+    }
+    lv_obj_t *w = label(agenda, when, 24, 0, y, 130);
+    lv_obj_set_style_text_color(w, lv_color_hex(0xE0B060), 0);
+    lv_obj_t *s = label(agenda, e->summary[0] ? e->summary : "(제목 없음)", 24,
+                        140, y, 500);
+    lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(s, 34);
+  }
+  if (cal.truncated || y >= 600)
+    label(agenda, "…", 24, 140, y, 500);
+}
+static void build_sleep(void) {
+  clock_label = label(root, "", 120, 80, 220, 520);
+  date_label = label(root, "", 32, 80, 380, 520);
+  lv_obj_set_style_text_color(date_label, lv_color_hex(0x8FA3B8), 0);
+  agenda = lv_obj_create(root);
+  lv_obj_remove_style_all(agenda);
+  lv_obj_set_pos(agenda, 600, 110);
+  lv_obj_set_size(agenda, 640, 640);
+  lv_obj_clear_flag(agenda, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+  agenda_state = -1;
+  sleep_clock();
+  sleep_agenda();
+}
 static void build(void) {
   if (root)
     lv_obj_delete(root);
@@ -362,6 +461,11 @@ static void build(void) {
   lv_obj_set_style_text_font(root, ui_font(24), 0);
   lv_obj_set_size(root, 1280, 800);
   lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+  clock_label = date_label = agenda = NULL;
+  if (sleeping) {
+    build_sleep();
+    return;
+  }
   if (cfg.screen == 3 && !settings_page) {
     uint32_t base = 0x163344;
     if (artwork.pixels) {
@@ -576,6 +680,37 @@ static void frame(lv_timer_t *t) {
     if (artwork.pixels && !settings_page && cfg.screen != 1)
       rebuild = true;
   }
+  int64_t silent_us = silence_timer_step(
+      &sleep_silence, now,
+      audio.block_count && audio.level.rms_dbfs >= -55);
+  bool want_sleep = !settings_page && silent_us >= SLEEP_AFTER_US &&
+                    now >= sleep_snooze_until;
+  if (want_sleep != sleeping) {
+    sleeping = want_sleep;
+    rebuild = true;
+    if (sleeping) {
+      calendar_service_refresh();
+      sleep_refresh_at = now + 15LL * 60 * 1000000;
+      // Dim while nobody is listening; restored from settings on wake.
+      board_backlight_set(cfg.brightness > 30 ? 30 : cfg.brightness);
+    } else {
+      board_backlight_set(cfg.brightness);
+    }
+    ESP_LOGI(TAG, "SLEEP %s", sleeping ? "enter: silence, calendar screen"
+                                       : "exit: sound or touch");
+  }
+  if (sleeping && !rebuild) {
+    if (now >= sleep_refresh_at) {
+      sleep_refresh_at = now + 15LL * 60 * 1000000;
+      calendar_service_refresh();
+    }
+    if (now >= sleep_clock_at) {
+      sleep_clock_at = now + 1000000;
+      sleep_clock();
+      sleep_agenda();
+    }
+    return; // no meters, lyrics or artwork while sleeping
+  }
   vinyl_update(default_record, now);
   float dt = (now - last_frame) / 1000000.0f;
   last_frame = now;
@@ -657,8 +792,8 @@ static void frame(lv_timer_t *t) {
   updates++;
   if (now - report_time >= 5000000) {
     float seconds = (now - report_time) / 1000000.0f;
-    ESP_LOGI(TAG, "render %.1f fps, updates %.1f Hz", rendered / seconds,
-             updates / seconds);
+    ESP_LOGI(TAG, "render %.1f fps, updates %.1f Hz, silent %llds", rendered / seconds,
+             updates / seconds, (long long)(silence_timer_step(&sleep_silence, now, false) / 1000000));
     report_time = now;
     rendered = updates = 0;
   }
@@ -676,6 +811,7 @@ void music_ui_start(lv_display_t *display) {
   lv_obj_clear_flag(lv_screen_active(), LV_OBJ_FLAG_SCROLLABLE);
   build();
   last_activity = esp_timer_get_time();
+  silence_timer_init(&sleep_silence, 1000000.0f, 0.6f);
   for (lv_indev_t *input = lv_indev_get_next(NULL); input;
        input = lv_indev_get_next(input)) {
     if (lv_indev_get_display(input) == display)

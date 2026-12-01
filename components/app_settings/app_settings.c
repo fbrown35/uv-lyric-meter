@@ -12,6 +12,22 @@
 #include <string.h>
 
 static app_config_t config;
+esp_err_t app_settings_flash_test(void) {
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open("diag", NVS_READWRITE, &handle);
+  if (err != ESP_OK) return err;
+  uint8_t probe[1024];
+  for (int i = 0; i < 12 && err == ESP_OK; i++) {
+    memset(probe, i, sizeof(probe));
+    err = nvs_set_blob(handle, "flash_probe", probe, sizeof(probe));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+  esp_err_t cleanup = nvs_erase_key(handle, "flash_probe");
+  if (cleanup == ESP_OK) cleanup = nvs_commit(handle);
+  nvs_close(handle);
+  return err == ESP_OK ? cleanup : err;
+}
 static SemaphoreHandle_t mutex;
 static _Atomic(app_control_handler_t) control_handler;
 void app_settings_register_control(app_control_handler_t handler) {
@@ -123,6 +139,36 @@ static bool public_options(cJSON *j, app_config_t *c) {
   }
   return true;
 }
+bool app_settings_get_ical_url(char *out, size_t cap) {
+  nvs_handle_t nvs;
+  size_t n = cap;
+  out[0] = 0;
+  if (nvs_open("music", NVS_READONLY, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = nvs_get_str(nvs, "ical_url", out, &n);
+  nvs_close(nvs);
+  if (err != ESP_OK)
+    out[0] = 0;
+  return err == ESP_OK && strncmp(out, "https://", 8) == 0;
+}
+// Stores (or with an empty string, removes) the private calendar URL.
+static bool store_ical_url(const char *url) {
+  size_t len = strlen(url);
+  if (len && (len >= 512 || strncmp(url, "https://", 8) != 0 ||
+              strpbrk(url, " \r\n\t")))
+    return false;
+  nvs_handle_t nvs;
+  if (nvs_open("music", NVS_READWRITE, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = len ? nvs_set_str(nvs, "ical_url", url)
+                      : nvs_erase_key(nvs, "ical_url");
+  if (err == ESP_ERR_NVS_NOT_FOUND)
+    err = ESP_OK;
+  if (err == ESP_OK)
+    err = nvs_commit(nvs);
+  nvs_close(nvs);
+  return err == ESP_OK;
+}
 static void provision(void *unused) {
   (void)unused;
   char line[1600];
@@ -158,6 +204,14 @@ static void provision(void *unused) {
       // Never log received lines or credentials. The host waits for this fixed
       // acknowledgement.
       ESP_LOGI("provision", "%s", ok ? "PROVISION_OK" : "PROVISION_FAILED");
+    }
+    if (!overflow && strncmp(line, "CALENDAR ", 9) == 0) {
+      cJSON *j = cJSON_Parse(line + 9);
+      cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "ical_url");
+      bool ok = cJSON_IsString(v) && store_ical_url(v->valuestring);
+      cJSON_Delete(j);
+      // Never log the URL; it grants read access to the calendar.
+      ESP_LOGI("provision", "%s", ok ? "CALENDAR_OK" : "CALENDAR_FAILED");
     }
     if (!overflow && strncmp(line, "SETTINGS ", 9) == 0) {
       cJSON *j = cJSON_Parse(line + 9);

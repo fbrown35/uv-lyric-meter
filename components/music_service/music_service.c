@@ -8,12 +8,15 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "image_pixels.h"
 #include "lrc.h"
+#include "lyric_match.h"
+#include "calendar_service.h"
 #include "music_net.h"
 #include "pcm_prepare.h"
 #include "recog_retry.h"
@@ -35,6 +38,7 @@ static int64_t anchor_us;
 static int anchor_position_ms;
 static int track_end_ms;
 static bool art_ready;
+static jpeg_decoder_handle_t jpeg_engine;
 static struct {
   char primary[768], fallback[768];
   uint32_t track_id;
@@ -286,6 +290,82 @@ static void encode(char *out, size_t cap, const char *text) {
   }
   out[used] = 0;
 }
+// Alternative spellings of the current track from AudD's Apple Music and
+// Spotify blocks (often the original Hangul). Worker task only.
+static char alt_title[2][192], alt_artist[2][192];
+// Runs one LRCLIB search and keeps the best-scoring candidate in *best.
+static void search_once(const char *url, const lyric_want_t *want,
+                        bool artist_only, cJSON **best, double *best_score) {
+  size_t length;
+  int code;
+  uint8_t *body = get(url, JSON_CAP, &length, &code);
+  ESP_LOGI(TAG, "Lyrics search%s HTTP status: %d, response bytes: %u",
+           artist_only ? " (artist)" : "", code, (unsigned)length);
+  cJSON *json = body ? cJSON_Parse((char *)body) : NULL;
+  free(body);
+  cJSON *item, *list = cJSON_IsArray(json) ? json : NULL;
+  cJSON_ArrayForEach(item, list) {
+    cJSON *duration = cJSON_GetObjectItemCaseSensitive(item, "duration");
+    double score = lyric_candidate_score(
+        want, string(item, "trackName"), string(item, "artistName"),
+        cJSON_IsNumber(duration) ? duration->valuedouble : 0,
+        *string(item, "syncedLyrics") != 0, artist_only);
+    if (score < 0 || (!*string(item, "syncedLyrics") &&
+                      !*string(item, "plainLyrics")))
+      continue;
+    ESP_LOGI(TAG, "Lyrics candidate accepted: %s / %s (score %.1f)",
+             string(item, "trackName"), string(item, "artistName"), score);
+    if (score < *best_score) {
+      cJSON_Delete(*best);
+      *best = cJSON_Duplicate(item, true);
+      *best_score = score;
+    }
+  }
+  cJSON_Delete(json);
+}
+// Fallback when the exact lookup misses: spelling-tolerant searches using the
+// recognized names, their Apple/Spotify spellings, the title alone and finally
+// the artist alone (matched by duration). Stops at the first synced match.
+static cJSON *search_lyrics(const music_snapshot_t *track, const char *artist,
+                            const char *title) {
+  lyric_want_t want = {
+      {track->title, alt_title[0], alt_title[1]},
+      {track->artist, alt_artist[0], alt_artist[1]},
+      track->duration_ms > 0 ? track->duration_ms / 1000.0 : 0};
+  static char url[2048], a2[576], t2[576];
+  cJSON *best = NULL;
+  double score = 1e9;
+  snprintf(url, sizeof(url), "https://lrclib.net/api/search?q=%s%%20%s", artist,
+           title);
+  search_once(url, &want, false, &best, &score);
+  for (int i = 0; i < 2 && score >= 10; i++) {
+    if (!*alt_title[i] || !strcmp(alt_title[i], track->title))
+      continue;
+    encode(t2, sizeof(t2), alt_title[i]);
+    encode(a2, sizeof(a2), *alt_artist[i] ? alt_artist[i] : track->artist);
+    snprintf(url, sizeof(url), "https://lrclib.net/api/search?q=%s%%20%s", a2,
+             t2);
+    search_once(url, &want, false, &best, &score);
+    break; // one alternative spelling search is enough
+  }
+  if (score >= 10) {
+    snprintf(url, sizeof(url), "https://lrclib.net/api/search?track_name=%s",
+             title);
+    search_once(url, &want, false, &best, &score);
+  }
+  if (score >= 10 && want.duration_s > 0) {
+    const char *who = artist;
+    for (int i = 0; i < 2; i++) // prefer an Apple/Spotify spelling that differs
+      if (*alt_artist[i] && strcmp(alt_artist[i], track->artist)) {
+        encode(a2, sizeof(a2), alt_artist[i]);
+        who = a2;
+        break;
+      }
+    snprintf(url, sizeof(url), "https://lrclib.net/api/search?q=%s", who);
+    search_once(url, &want, true, &best, &score);
+  }
+  return best;
+}
 static lrc_document_t *load_lyrics(const music_snapshot_t *track) {
   for (int i = 0; i < 20; i++)
     if (cache[i].doc && strcmp(cache[i].title, track->title) == 0 &&
@@ -312,40 +392,8 @@ static lrc_document_t *load_lyrics(const music_snapshot_t *track) {
            (unsigned)length);
   cJSON *json = body ? cJSON_Parse((char *)body) : NULL;
   free(body);
-  if (!json && code == 404) {
-    char query[1200];
-    snprintf(query, sizeof(query), "%s%%20%s", artist, title);
-    snprintf(url, sizeof(url), "https://lrclib.net/api/search?q=%s", query);
-    body = get(url, JSON_CAP, &length, &code);
-    ESP_LOGI(TAG, "Lyrics search HTTP status: %d, response bytes: %u", code,
-             (unsigned)length);
-    json = body ? cJSON_Parse((char *)body) : NULL;
-    free(body);
-    if (cJSON_IsArray(json)) {
-      cJSON *best = NULL, *item;
-      double distance = 1e9;
-      cJSON_ArrayForEach(item, json) {
-        ESP_LOGI(TAG, "Lyrics candidate: %s / %s", string(item, "trackName"),
-                 string(item, "artistName"));
-        if (strcasecmp(string(item, "trackName"), track->title) != 0 ||
-            strcasecmp(string(item, "artistName"), track->artist) != 0)
-          continue;
-        cJSON *duration = cJSON_GetObjectItemCaseSensitive(item, "duration");
-        double delta =
-            cJSON_IsNumber(duration) && track->duration_ms > 0
-                ? fabs(duration->valuedouble - track->duration_ms / 1000.0)
-                : 0;
-        if (delta < distance) {
-          best = item;
-          distance = delta;
-        }
-      }
-      cJSON *selected =
-          best && distance <= 3 ? cJSON_Duplicate(best, true) : NULL;
-      cJSON_Delete(json);
-      json = selected;
-    }
-  }
+  if (!json && code == 404)
+    json = search_lyrics(track, artist, title);
   lrc_document_t *doc = heap_caps_malloc(sizeof(*doc), MALLOC_CAP_SPIRAM);
   const char *text = string(json, "syncedLyrics");
   if (!*text)
@@ -371,7 +419,6 @@ extern const uint8_t jpeg_test_start[] asm("_binary_jpeg_color_test_jpg_start");
 extern const uint8_t jpeg_test_end[] asm("_binary_jpeg_color_test_jpg_end");
 static bool decode_jpeg(const uint8_t *jpeg, size_t bytes, music_art_t *image) {
   jpeg_decode_picture_info_t info;
-  jpeg_decoder_handle_t engine = NULL;
   if (jpeg_decoder_get_info(jpeg, bytes, &info) != ESP_OK || !info.width ||
       !info.height || info.width > 1024 || info.height > 1024)
     return false;
@@ -385,16 +432,14 @@ static bool decode_jpeg(const uint8_t *jpeg, size_t bytes, music_art_t *image) {
   image->pixels = jpeg_alloc_decoder_mem(size, &allocation, &allocated);
   if (!image->pixels)
     return false;
-  jpeg_decode_engine_cfg_t ec = {.timeout_ms = 2000};
-  esp_err_t err = jpeg_new_decoder_engine(&ec, &engine);
+  esp_err_t err = jpeg_engine ? ESP_OK : ESP_ERR_NO_MEM;
   if (err == ESP_OK) {
     jpeg_decode_cfg_t dc = {.output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
                             .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_RGB,
                             .conv_std = JPEG_YUV_RGB_CONV_STD_BT601};
     uint32_t written = 0;
-    err = jpeg_decoder_process(engine, &dc, jpeg, bytes, image->pixels,
+    err = jpeg_decoder_process(jpeg_engine, &dc, jpeg, bytes, image->pixels,
                                allocated, &written);
-    jpeg_del_decoder_engine(engine);
   }
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "JPEG decode failed: %s", esp_err_to_name(err));
@@ -555,6 +600,16 @@ static request_result_t request(const app_config_t *cfg, bool waiting_next) {
   if (cJSON_IsNumber(duration) && duration->valuedouble > 0 &&
       duration->valuedouble < 86400000)
     track.duration_ms = (int)duration->valuedouble;
+  copy(alt_title[0], sizeof(alt_title[0]), string(apple, "name"));
+  copy(alt_artist[0], sizeof(alt_artist[0]), string(apple, "artistName"));
+  copy(alt_title[1], sizeof(alt_title[1]), string(spotify, "name"));
+  copy(alt_artist[1], sizeof(alt_artist[1]),
+       string(cJSON_GetArrayItem(
+                  cJSON_GetObjectItemCaseSensitive(spotify, "artists"), 0),
+              "name"));
+  ESP_LOGI(TAG, "Recognized: %s / %s (apple: %s / %s, spotify: %s / %s)",
+           track.title, track.artist, alt_title[0], alt_artist[0],
+           alt_title[1], alt_artist[1]);
   int position = timecode(string(result, "timecode"));
   char artwork[768] = {0};
   cJSON *aw = cJSON_GetObjectItemCaseSensitive(apple, "artwork");
@@ -634,6 +689,17 @@ static request_result_t request(const app_config_t *cfg, bool waiting_next) {
   return REQUEST_MATCHED;
 }
 static bool control(const char *command) {
+  if (strcmp(command, "FLASH_TEST") == 0) {
+    esp_err_t err = app_settings_flash_test();
+    ESP_LOGI(TAG, "FLASH_TEST result=%s", esp_err_to_name(err));
+    return err == ESP_OK;
+  }
+  if (strcmp(command, "CALENDAR_REFRESH") == 0) {
+    calendar_service_refresh(); // result is logged as "CALENDAR fetch ..."
+    return true;
+  }
+  if (strcmp(command, "CRASH_CLEAR") == 0)
+    return app_settings_clear_crash() == ESP_OK;
   if (strcmp(command, "RECOGNIZE") == 0) {
     music_service_recognize();
     return true;
@@ -651,12 +717,23 @@ static bool control(const char *command) {
            art_ready, state.status);
   int end = track_end_ms;
   xSemaphoreGive(lock);
+  unsigned stage_stamp = atomic_load(&stage_ms);
+  unsigned loop_stamp = atomic_load(&loop_ms);
+  // Sample the clock after the worker timestamps to avoid unsigned age underflow.
+  now = (unsigned)(esp_timer_get_time() / 1000);
   ESP_LOGI(TAG,
            "SERVICE_DIAG stage=%d stage_age_ms=%u loop_age_ms=%u pending=%d "
            "wifi=%d time=%d busy=%d track=%d lyric_end=%d",
-           atomic_load(&active_stage), now - atomic_load(&stage_ms),
-           now - atomic_load(&loop_ms), atomic_load(&manual),
+           atomic_load(&active_stage), now - stage_stamp,
+           now - loop_stamp, atomic_load(&manual),
            music_net_connected(), music_net_time_ready(), busy, has_track, end);
+  ESP_LOGI(TAG, "SERVICE_MEMORY reset_reason=%d internal=%u dma=%u dma_largest=%u psram=%u",
+           (int)esp_reset_reason(),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  app_settings_log_crash_report();
   return true;
 }
 static void worker(void *unused) {
@@ -770,6 +847,11 @@ void music_service_start(void) {
     return;
   }
   app_settings_register_control(control);
+  // Reserve decoder descriptors before fonts/network fragment scarce internal DMA RAM.
+  jpeg_decode_engine_cfg_t jpeg_config = {.timeout_ms = 2000};
+  esp_err_t jpeg_err = jpeg_new_decoder_engine(&jpeg_config, &jpeg_engine);
+  if (jpeg_err != ESP_OK)
+    ESP_LOGE(TAG, "JPEG engine initialization: %s", esp_err_to_name(jpeg_err));
   copy(state.status, sizeof(state.status), "음악을 듣는 중…");
   anchor_us = esp_timer_get_time();
   xTaskCreatePinnedToCore(worker, "recog_task", 24576, NULL, 2, NULL, 0);

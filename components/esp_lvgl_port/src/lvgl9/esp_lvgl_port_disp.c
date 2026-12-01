@@ -99,6 +99,23 @@ static bool lvgl_port_flush_dpi_vsync_ready_callback(esp_lcd_panel_handle_t pane
 #endif
 #endif
 static void lvgl_port_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_t *color_map);
+#if CONFIG_LCD_DSI_ISR_CACHE_SAFE
+// Local patch: cache-off ISR only touches an internal context/semaphore, never LVGL/PSRAM.
+static bool IRAM_ATTR lvgl_port_dsi_safe_ready(esp_lcd_panel_handle_t panel,
+        esp_lcd_dpi_panel_event_data_t *event, void *user_ctx)
+{
+    lvgl_port_display_ctx_t *ctx = user_ctx;
+    BaseType_t wake = pdFALSE;
+    xSemaphoreGiveFromISR(ctx->trans_sem, &wake);
+    return wake == pdTRUE;
+}
+
+static void lvgl_port_dsi_wait(lv_display_t *display)
+{
+    lvgl_port_display_ctx_t *ctx = lv_display_get_driver_data(display);
+    xSemaphoreTake(ctx->trans_sem, portMAX_DELAY);
+}
+#endif
 static void lvgl_port_disp_size_update_callback(lv_event_t *e);
 static void lvgl_port_disp_rotation_update(lvgl_port_display_ctx_t *disp_ctx);
 static void lvgl_port_display_invalidate_callback(lv_event_t *e);
@@ -166,7 +183,33 @@ lv_display_t *lvgl_port_add_disp_dsi(const lvgl_port_display_cfg_t *disp_cfg,
             cbs.on_color_trans_done = lvgl_port_flush_dpi_panel_ready_callback;
         }
         /* Register done callback */
-        esp_lcd_dpi_panel_register_event_callbacks(disp_ctx->panel_handle, &cbs, disp);
+#if CONFIG_LCD_DSI_ISR_CACHE_SAFE
+        if (!disp_ctx->trans_sem) {
+            disp_ctx->trans_sem = xSemaphoreCreateBinary();
+            if (!disp_ctx->trans_sem) {
+                lvgl_port_remove_disp(disp);
+                lvgl_port_unlock();
+                return NULL;
+            }
+        }
+        if (dsi_cfg->flags.avoid_tearing) {
+            cbs.on_refresh_done = lvgl_port_dsi_safe_ready;
+        } else {
+            cbs.on_color_trans_done = lvgl_port_dsi_safe_ready;
+            lv_display_set_flush_wait_cb(disp, lvgl_port_dsi_wait);
+        }
+        esp_err_t callback_err = esp_lcd_dpi_panel_register_event_callbacks(
+            disp_ctx->panel_handle, &cbs, disp_ctx);
+#else
+        esp_err_t callback_err = esp_lcd_dpi_panel_register_event_callbacks(
+            disp_ctx->panel_handle, &cbs, disp);
+#endif
+        if (callback_err != ESP_OK) {
+            ESP_LOGE(TAG, "DSI callback registration failed: %s", esp_err_to_name(callback_err));
+            lvgl_port_remove_disp(disp);
+            lvgl_port_unlock();
+            return NULL;
+        }
 
         /* Apply rotation from initial display configuration */
         lvgl_port_disp_rotation_update(disp_ctx);
@@ -322,7 +365,7 @@ static lv_display_t *lvgl_port_add_disp_priv(const lvgl_port_display_cfg_t *disp
     }
 
     /* Display context */
-#if CONFIG_LCD_RGB_ISR_IRAM_SAFE
+#if CONFIG_LCD_RGB_ISR_IRAM_SAFE || CONFIG_LCD_DSI_ISR_CACHE_SAFE
     /* When ISR IRAM safety is enabled, the display context is passed directly
     * to the ISR callback as user_ctx. It must reside in internal RAM so it
     * remains accessible when the cache is disabled during SPI flash operations. */

@@ -388,3 +388,55 @@
 - 사용자 요청으로 연결된 GitHub 앱의 fbrown35/uv-lyric-meter(빈 공개 저장소) 확인. 로컬main/origin 초기화.
 - 최신 표시 설정/프리텐다드/LP와 표지 복귀를 README·사용법에 반영. 비어 있는 .secrets.example.json 제공.
 - 실제 자격 증명 값/인증 키 패턴 검사0건. secrets/build/managed_components/flash backup/test 실행파일 제외. SDK defaults와 dependency lock, OFL 및 외부 컴포넌트 라이선스 포함. 호스트 테스트 통과.
+
+## 2026-11-26 — 간헐적 파란 화면/자동 재부팅 안정성 수정
+
+- 사용자: 파란 화면 뒤 자동 재부팅/Wi-Fi 재연결. 수정 전45초 수집에서 reboot/panic 자체는 미재현. JPEG decoder rxlink ESP_ERR_NO_MEM 반복은 실제 관찰. 단순 Wi-Fi 설정 문제로 판단하지 않음.
+- JPEG 디코더 엔진/내부 DMA descriptor를 UI/네트워크 전 초기 확보해 워커가 재사용. 작은 default malloc도 PSRAM 우선(alwaysinternal0), 내부 DMA reserve64KB. 큰 그림/PCM/폰트는 기존처럼PSRAM.
+- LCD_DSI_ISR_CACHE_SAFE/DW_GDMA_ISR_IRAM_SAFE 활성화. LVGL9 포트는 내부 RAM context와 semaphore만 ISR에서 접근하며 task flush-wait에서 완료 처리. PSRAM LVGL객체에 ISR 직접 접근 제거. callback 등록 오류 처리 추가.
+- ELF 검사: DSI safe callback, DMA rearm 관련함수, xQueueGiveFromISR 모두0x4ff... IRAM에 배치 확인. 호스트 테스트/IDF6.0.2 빌드 통과.
+- BOOT reset_reason,30초 HEALTH heap/DMA통계, DIAG reset_reason/메모리 추가. FLASH_TEST는 별도diag namespace에서12회1KB NVS쓰기/commit 후키삭제, 사용자설정/비밀값은 변경하지 않음. 실제캐시중단회귀시험용.
+- 이전80MHz/1500Mbps/V4·10·30/offset0/RGB888 패널 보정은 유지. 재부팅 직접원인은 아직stacktrace로확정하지 않았으며 업로드 후스트레스/연속동작 검증 예정.
+- 업로드/해시 검증 완료. 별도diag namespace NVS1024byte×12회×3세트(총36회) 모두ESP_OK. 사용자 현재 화면정상 확인.
+- 130초연속 로그: 가사/아트2곡, HTTP200, JPEG400×400 성공. 의도적USB reset 이외 재부팅/패닉/underrun/메모리할당실패없음. 내부 free169855B, DMAfree130775B/최대63488B, 내부최소169219B로안정. UI 업데이트 약40~50Hz, 정지화면 render감소는 invalidation없는 정상상태.
+- IRQ함수와 DMA재시작함수 ELF IRAM 배치확인, UART공개설정지연6400/감도-27 유지확인예정. 진단 age의 worker timestamp 동시갱신 unsigned underflow도 시각샘플순서로수정. 장시간 간헐재부팅원인은 기존panic미확보이므로 완전확정으로표현하지 않음.
+- 진단 timestamp 수정 포함 최종 앱 업로드/해시 검증 완료. git diff --check 통과. 기존 설정과 연결 상태 재조회 완료(최종 로그는 채팅work에보관).
+
+## 2026-12-01 — 리셋 원인 확보 장치 + 10분 무음 잠자기/캘린더 화면 (업로드 전)
+
+- 리셋 원인: 기존 펌웨어는 코어덤프 꺼짐(ESP_COREDUMP_ENABLE_TO_NONE)이라 시리얼 미연결 상태의 리셋 원인이 남지 않았음. 현장 DIAG(업타임18초)는 reset_reason=1(전원 켜짐, 사용자가 USB 재연결)이라 직전 파란 화면 리셋 원인은 **미확보**. 추측으로 확정하지 않음.
+- 추가: partitions.csv에 coredump 0xF10000/256K(기존 storage 뒤 빈 영역, 다른 파티션 오프셋 불변), sdkconfig ESP_COREDUMP_ENABLE_TO_FLASH(ELF). app_settings/boot_report.c: diag namespace "boots"에 최근8회 reset reason/부팅 횟수 기록, 부팅·CONTROL DIAG에서 BOOT_HISTORY와 저장된 CRASH(task/pc/mcause/mtval/ra/panic reason) 출력. service_control.py가 두 줄을 함께 표시.
+- 연결 관찰(20:01~20:06): Mac 로그상 USB 장치 분리 사유는 모두 "hardware connection lost", 이후 cableChange on/off 반복하며 미열거. 사용자 확인으로 보드 화면은 계속 정상이었음 → 펌웨어 리셋이 아니라 케이블/커넥터 접촉 문제로 판단. Chrome/zoom/ego lite가 USB 장치 열기를 시도하는 로그도 있음(실패, 영향 미확인).
+- 잠자기 화면: RMS<-55dBFS가 CONFIG_MUSIC_DISPLAY_SLEEP_AFTER_S(기본600초) 이어지면 시계(120px Pretendard, 지연 생성)/날짜/오늘 일정 화면, 백라이트 최대30%. 소리 복귀 시 즉시 원래 화면·밝기 복귀, 터치 시 10분간 깨움(깨우는 터치는 버튼 실행 안 함). 잠자기 중 미터/가사/아트 갱신 생략.
+- 캘린더: 사용자 선택으로 비공개 iCal URL 방식. NVS music/ical_url에 별도 저장(config_v1 구조체 불변), USB `CALENDAR {...}` 명령과 tools/provision_calendar.py(.secrets.json의 google_ical_url, --clear 지원). URL은 로그/코드/sdkconfig에 남기지 않음. provision.py는 이제 세 자격 증명 키만 전송.
+- components/calendar: ical_day.c 순수 C 스트리밍 파서(512B 줄 버퍼, 오늘 겹치는 일정 최대16개, folding/escape/UTF-8 잘림 처리, TZID·floating=기기 로컬, Z=UTC, DATE=종일, DURATION, STATUS:CANCELLED, RRULE DAILY/WEEKLY(BYDAY)/MONTHLY(BYMONTHDAY, nBYDAY)/YEARLY + INTERVAL/UNTIL/COUNT, EXDATE, RECURRENCE-ID 변경 회차). 그 외 RRULE(BYSETPOS 등)과 TZID별 시간대 변환/DST는 미지원. calendar_service.c는 잠자기 진입 시와 15분마다만 TLS 요청(인식 중 내부RAM 경합 회피), 실패 시 30초 후1회 재시도, 이전 목록 유지. TZ는 CONFIG_MUSIC_DISPLAY_TIMEZONE(기본 KST-9).
+- 검증: 호스트 테스트(+ical 케이스 11종, 7바이트 분할 스트리밍) 및 ASan/UBSan 통과. IDF6.0.2 빌드 통과, 앱 0x45bd60/0x600000(27% 여유), 신규 경고 없음.
+- 미완: 보드 업로드/실기 로그 미실시(USB 연결 불안정). .secrets.json에 google_ical_url이 아직 비어 있음. 다음: 안정된 케이블로 업로드(파티션 테이블 포함 전체 flash) → provision_calendar.py → 11분 무음 시험과 사진 확인 → 장시간 연결 상태로 BOOT_HISTORY/CRASH 수집.
+- 업로드(2026-12-01 저녁): 첫 idf.py flash는 앱 43%에서 USB "hardware connection lost"로 중단(부트로더/파티션 표는 검증 완료). 케이블 교체 후 앱을 256KB×18조각 재시도 방식으로 기록, 이후 bootloader/partition/app 전체 verify-flash digest 일치.
+- 실기 부팅 30초: coredump 파티션 인식(Init core dump to flash, 0xf10000 256KB), BOOT_HISTORY boots=1 recent=11(의도적 USB reset), CRASH none stored. render 약41~46fps, panic/underrun/NO_MEM 0건. NVS 설정 유지(delay 6400, automatic=1; vu_ref는 기존 NVS값 -30 그대로, 변경하지 않음).
+- 남은 일: google_ical_url 입력 후 provision_calendar.py, 11분 무음 잠자기 화면 실기/사진 확인, 다음 파란 화면 리셋 뒤 DIAG로 CRASH/BOOT_HISTORY 수집.
+- 무음 판정 보정: 실기 1차(13분) 중앙값 -65dBFS였지만 짧은 생활 소음(200ms 샘플 85개가 -55 이상)이 10분 타이머를 계속 리셋, 최장 무음247초로 미진입. 2차(“2초 연속 소리” 규칙)도 UI 16ms 샘플의 산발 스파이크가 이어져 미진입. 최종: level_meter/silence_timer.c(순수 C, 호스트/ASan/UBSan 테스트) — loud 표본의 1초 EMA가 0.6 이상일 때만 음악으로 판단. LP 10초 판정은 기존 그대로. render 로그에 silent 초 표시.
+- 실기 3차: silent 카운터가 끊김 없이 증가, 부팅 603.9초에 SLEEP enter. 사용자 사진: 어두운 화면, 21:52 큰 시계, “12월 1일 화요일”, “오늘 일정 / 캘린더가 설정되지 않았어요” 정상. 음악 재생 시 688.2초 SLEEP exit(직전 mic 약 -51dBFS), silent 0s. 전 구간 panic/NO_MEM 없음, CRASH none stored. 로그 수신용 포트 열기는 USB reset(reason 11)을 일으키므로 시험 중 재접속 주의.
+- 남은 일: google_ical_url 입력 → provision_calendar.py → 일정 표시 실기 확인. 다음 파란 화면 리셋 뒤 DIAG로 CRASH/BOOT_HISTORY 수집.
+
+## 2026-12-01 — 파란 화면 리셋 원인 확보 및 수정
+
+- 사용자 신고 직후 DIAG(리셋 없음): reset_reason=4(PANIC), BOOT_HISTORY recent=4,11…, CRASH task=taskLVGL, reason "assert failed: tlsf_free tlsf.c:630 block already marked as free"(힙 이중 해제).
+- 코어덤프(0xf10000) 읽어 ELF 스택 스캔+addr2line(espcoredump/gdb17은 이 코어에서 내부 오류): frame → update_text(music_ui.c:633) → lv_label set_text → lv_text_get_next_line → ttf_get_glyph_pair_kerning_width → lv_cache_acquire_or_create(kerning cache) → cache_evict_one → tiny_ttf_kerning_cache_free_cb → tlsf_free assert.
+- 원인(LVGL 9.4.0 managed component): tiny_ttf_kerning_cache_compare_cb가 glyph index 차이를 int8_t(lv_cache_compare_res_t)로 반환. 한글 glyph index(수천 단위) 차이가 잘려 부호/0이 틀어짐 → LRU 레드블랙트리 불변식 깨짐 → 제거/축출 시 같은 노드 이중 해제. 같은 함수는 kerning entry를 glyph_cache로 release하는 실수도 있음. glyph/draw-data 비교 함수는 정상(>/< 비교).
+- 수정: CONFIG_LV_TINY_TTF_CACHE_KERNING_CNT=0(sdkconfig.idf6, sdkconfig.defaults에 이유 주석). LVGL 자체의 "No cache" 경로로 kerning 직접 계산, 깨진 트리/잘못된 release 경로를 타지 않음. managed_components 패치 없음. 실기 렌더 약40~46fps로 이전과 동일.
+- CONTROL CRASH_CLEAR(esp_core_dump_image_erase) 추가, 수집한 코어는 build-idf6/crash/core-2026-12-01-tlsf.bin(빌드 폴더, Git 제외). 수정 앱 업로드/해시 검증, CRASH_CLEAR ESP_OK 후 CRASH none stored 확인. 장시간 재발 여부는 soak 진행 중.
+- 수정 후 15분 soak(한국어 곡 6곡 인식): 시작 USB reset 1회 외 재부팅/패닉/tlsf 0건, render 중앙값45fps. 장시간(수 시간) 재발 여부는 계속 관찰.
+
+## 2026-12-01 — 한국어 곡이 영어 제목으로 인식될 때 가사 누락 개선
+
+- 원인: LRCLIB get 404 후 search 결과를 AudD 제목·가수와 대소문자만 무시한 **정확 일치**로만 채택. "Unspecial / 태연 (TAEYEON)"처럼 표기가 다르거나 한글 제목이면 버림. soak 중 6곡 중 3곡은 q="가수 제목" 검색 결과 자체가 0건.
+- lyrics/lyric_match.c(순수 C, 호스트/ASan/UBSan 테스트): 정규화(영문 소문자·숫자·비ASCII만 유지, UTF-8 경계 보존) 후 포함 관계로 이름 비교. 채택 규칙: 제목+가수 일치 ±3초(길이 모르면 길이 무시), 제목만 일치 ±2초, 가수만 일치 ±1초(가수 검색에서만). 시간 가사 우선.
+- music_service: AudD apple_music(name/artistName)와 spotify(name/artists[0].name) 표기를 함께 기록(Recognized 로그). 검색 순서: get → q=가수+제목 → 대체 표기 1회 → track_name=제목 → (길이 아는 경우) q=가수(대체 표기 우선). 시간 가사 찾으면 중단, 최대 4회 검색. 실기 결과 확인 진행 중.
+- 실기(22:20~22:28, 한국어 곡 3곡): Redoor "Forever Has Always Been" get 200, AKMU "Joy, Sorrow, A Beautiful Heart" get 200, OVAN "Flower" get 404 → q=가수+제목 검색 191KB에서 "Flower / 오반(OVAN)" 등 후보 채택, 3곡 모두 시간 가사. 재부팅/패닉 0건. 이 3곡은 AudD/Apple/Spotify 표기가 모두 영어로 동일했으므로, 실제 한글 제목만 있는 LRCLIB 항목에 대한 title-only/가수+길이 경로는 아직 실기에서 발동하지 않음(호스트 테스트만).
+
+## 2026-12-01 — 캘린더 URL 등록
+
+- 사용자가 .secrets.json에 google_ical_url 입력(형식만 검사: https/calendar.google.com/.ics/공백 없음, 값 미출력, 권한 0600 유지). tools/provision_calendar.py로 NVS 저장 CALENDAR_OK.
+- CONTROL CALENDAR_REFRESH 추가(calendar_service_refresh; 로그는 상태와 개수만, URL/일정 제목 미출력). service_control.py가 CALENDAR fetch 줄까지 대기.
+- 실기: CALENDAR fetch err=ESP_OK http=200(chunked) today=0. Mac에서 같은 피드를 같은 ical_day.c로 개수만 검증: 16 VEVENT, RRULE 0, 마지막 일정 2026-11-04, 12/1~12/3 일정 0건(실제와 일치). 11/1~11/4는 원본 DTSTART 각1건 = 파서 각1건. 따라서 오늘 화면의 “오늘 남은 일정이 없어요”는 정상. 실제 일정 행 표시 화면은 오늘 일정이 생기면 사진 확인 필요.

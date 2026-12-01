@@ -16,6 +16,22 @@ menu "Music display"
             more sensitive without increasing microphone ADC gain or clipping.
             This user's current preference is -27 dBFS (+9 dB display sensitivity).
 
+    config MUSIC_DISPLAY_TIMEZONE
+        string "POSIX TZ for the clock and calendar sleep screen"
+        default "KST-9"
+        help
+            POSIX TZ string (not an IANA name). KST-9 = Korea Standard Time, UTC+9,
+            no DST. Calendar TZID/floating times are interpreted in this zone.
+
+    config MUSIC_DISPLAY_SLEEP_AFTER_S
+        int "Silence (RMS < -55 dBFS) before the calendar sleep screen (s)"
+        default 600
+        range 30 7200
+        help
+            The task request: switch after more than 10 minutes without music.
+            Brief noises do not restart the timer: sound counts as music only when
+            >= 60% of frames are above -55 dBFS in a ~1 s moving average (silence_timer.c).
+
     config MUSIC_DISPLAY_PCM_DUMP
         bool "Debug: dump 1 s of raw mic PCM over serial every 10 s"
         default n

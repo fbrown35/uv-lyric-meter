@@ -13,6 +13,20 @@
 - 일반 음악 UI에서도 사용자가 선 없음·화면 위치 정상·터치 정상 모두 확인함. 가사 기본/NVS +6400ms, 감도-27 유지.
 - RAW_SCAN/HOST_PATTERN/FIFO_PROBE/RAW_RGB888 진단은 정상 앱에서 모두 꺼짐.
 
+## 최신 안정성 설정 — 2026-11-26
+
+- 간헐 파란 화면/자동 재부팅 신고. 이전45초 로그에서는 JPEG DMA rxlink 할당 실패 반복을 실제 관찰, 재부팅 자체의 패닉은 아직 미확보.
+- LCD_DSI_ISR_CACHE_SAFE/DW_GDMA_ISR_IRAM_SAFE 켬. LVGL9 DSI 완료 ISR은 내부 RAM context/세마포어만 접근, LVGL flush-wait를 task에서 수행. 관련 콜백은IRAM. 기존 PSRAM LVGL 객체를 ISR에서 직접 건드리는 경로로 되돌리지 말 것.
+- 일반 malloc PSRAM 우선 SPIRAM_MALLOC_ALWAYSINTERNAL=0, 내부 reserve65536. JPEG engine은 UI전 확보/재사용. 과거512/32768 권고보다 이 값이 우선.
+- 36회1KB NVS 쓰기/GC 시험과130초 실제인식·가사·표지2곡 연속 시험에서 재부팅/underrun/할당실패 미발생, 사용자 화면정상 확인. 장시간 재발 여부까지 완전 증명한 것은 아님.
+- 공개 CONTROL DIAG에 reset_reason/heap/DMA 통계. FLASH_TEST는 별도diag key만 사용, 시험 후삭제하며 사용자 설정/자격 증명은 바꾸지 않음. BOOT reason11은 이 시험의 의도적USB reset에서 나온 값.
+
+## 2026-12-01 추가 (업로드 전, 상세는 docs/progress.md)
+
+- coredump 파티션 0xF10000/256K + ESP_COREDUMP_ENABLE_TO_FLASH. 부팅/DIAG에 BOOT_HISTORY, CRASH 출력. 끄지 말 것.
+- 10분 무음 잠자기 화면(시계/오늘 일정), 비공개 iCal URL은 NVS music/ical_url에만(tools/provision_calendar.py). URL 출력 금지.
+- 아직 보드 업로드/실기 확인 전. USB 끊김은 Mac 로그상 hardware connection lost(케이블/커넥터)였음.
+
 ## 사용자와 소통
 
 - 사용자에게 하는 설명·질문·요약은 **한국어**로 씁니다.
