@@ -30,6 +30,10 @@ void spectrum_init(spectrum_t *s, uint32_t rate)
         float hi = b + 1 < SPECTRUM_BANDS ? sqrtf(c * spectrum_band_hz[b + 1])
                                           : c * sqrtf(c / spectrum_band_hz[b - 1]);
         int l = (int)ceilf(lo / bin_hz), h = (int)floorf(hi / bin_hz);
+        // Nothing audible lives above 20 kHz; the codec/board noise there
+        // (seen as a lit 20k bar in a silent room) is left out.
+        int audible = (int)floorf(20000.0f / bin_hz);
+        if (h > audible) h = audible;
         if (h > max_bin) h = max_bin;
         if (l < 1) l = 1;
         if (h < l) l = h = (int)lroundf(c / bin_hz); // narrow low bands: nearest bin

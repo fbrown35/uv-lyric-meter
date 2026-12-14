@@ -14,3 +14,5 @@ void spectrum_meter_update(spectrum_meter_t *m, const float bands_db[SPECTRUM_BA
                            const float level_db[2], float ref_db, float dt);
 lv_obj_t *spectrum_meter_object(spectrum_meter_t *m);
 const char *spectrum_meter_theme_name(int theme);
+// Total lit segments (diagnostics).
+int spectrum_meter_debug_lit(spectrum_meter_t *m);

@@ -560,3 +560,15 @@
   런타임에 esp_partition_find("fonts") + esp_partition_mmap → lv_tiny_ttf_create_data로 64~120px(가사 집중 현재 줄)만 볼드 사용.
   nvs/phy/factory/coredump 오프셋은 그대로라 설정·자격 증명 유지. 파티션 표+폰트 영역 기록은 전체 flash 필요.
 - 필요한 승인: 폰트 다운로드, 파티션 표 변경(둘 다 사용자 확인 후). tools/build_font.py에 Bold 설치/검증 추가.
+
+## 2026-12-14 — 디지털(스펙트럼) 미터가 움직이지 않던 문제 수정
+
+- 증상(사용자): 디지털 미터가 움직이지 않음. 로그상 스펙트럼 값(약 50Hz 갱신)과 계산된 켜진 칸 수는 정상.
+- 진단 도구 추가: `CONTROL SCREENSHOT` → UI가 다음 프레임에 lv_snapshot(1/4 크기 320×200 RGB565)을 시리얼로 출력,
+  `python tools/screenshot.py out.png`로 PNG 저장. CONFIG_LV_USE_SNAPSHOT=y.
+- 캡처 결과: 모든 막대·L/R 막대가 꼭대기까지 켜진 채 고정. 원인: 성능 개선 때 쓴 `lv_draw_image(tile=1, image_area)`가
+  coords로 자르지 않고 비트맵 전체를 그림(레이어 클립으로만 잘림). 수정: 그리기 작업을 추가하는 동안만
+  `layer->_clip_area`를 막대 영역으로 좁힘(lv_draw.h 문서상 허용된 사용), 원본 위치에 전체 이미지를 그림.
+- 수정 후 캡처 2장: 막대 높이가 소리에 따라 달라지고 피크 캡이 떨어짐 확인. 조용할 때 20k 막대만 높던 것은 20kHz 초과 잡음 →
+  맨 위 대역 상한을 20kHz로 제한. 호스트 테스트 통과.
+- UI 5초 로그에 `spectrum seq/max_band/rms/ref/lit` 진단 줄 추가.

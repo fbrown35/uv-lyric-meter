@@ -89,3 +89,5 @@ CONFIG_LV_TINY_TTF_CACHE_KERNING_CNT=0
 
 # Radial gradients for the analog meter faces (drawn once into cached canvases)
 CONFIG_LV_USE_DRAW_SW_COMPLEX_GRADIENTS=y
+# Diagnostics: CONTROL SCREENSHOT (tools/screenshot.py)
+CONFIG_LV_USE_SNAPSHOT=y

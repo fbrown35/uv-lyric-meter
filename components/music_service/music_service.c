@@ -1145,7 +1145,16 @@ static request_result_t request(const app_config_t *cfg, bool waiting_next) {
   free(m);
   return result;
 }
+static atomic_bool screenshot_requested;
+bool music_service_take_screenshot_request(void) {
+  return atomic_exchange(&screenshot_requested, false);
+}
 static bool control(const char *command) {
+  if (strcmp(command, "SCREENSHOT") == 0) {
+    // The UI task captures the screen on its next frame (LVGL lock held there).
+    atomic_store(&screenshot_requested, true);
+    return true;
+  }
   if (strcmp(command, "FLASH_TEST") == 0) {
     esp_err_t err = app_settings_flash_test();
     ESP_LOGI(TAG, "FLASH_TEST result=%s", esp_err_to_name(err));

@@ -160,17 +160,23 @@ static void deleted(lv_event_t *e)
     free(m);
 }
 
-// Draws part of the all-lit bitmap: `image_area` pins the bitmap to the widget,
-// `tile` makes the software renderer crop it to `area`.
+// Draws only `area` of the all-lit bitmap. The layer's clip area is narrowed
+// while the draw task is added (lv_draw.h documents this use of _clip_area);
+// the tiled image path does NOT crop to its coords and showed every bar lit.
 static void blit(lv_layer_t *layer, const spectrum_meter_t *m, const lv_area_t *origin, lv_area_t area)
 {
-    if (area.x2 < area.x1 || area.y2 < area.y1) return;
+    const lv_area_t *c = &layer->_clip_area;
+    lv_area_t clip = {LV_MAX(c->x1, area.x1), LV_MAX(c->y1, area.y1), LV_MIN(c->x2, area.x2),
+                      LV_MIN(c->y2, area.y2)};
+    if (clip.x1 > clip.x2 || clip.y1 > clip.y2) return;
+    lv_area_t saved = layer->_clip_area;
+    layer->_clip_area = clip;
     lv_draw_image_dsc_t d;
     lv_draw_image_dsc_init(&d);
     d.src = m->lit;
-    d.tile = 1;
-    d.image_area = (lv_area_t){origin->x1, origin->y1, origin->x1 + m->w - 1, origin->y1 + m->h - 1};
-    lv_draw_image(layer, &d, &area);
+    lv_area_t full = {origin->x1, origin->y1, origin->x1 + m->w - 1, origin->y1 + m->h - 1};
+    lv_draw_image(layer, &d, &full);
+    layer->_clip_area = saved;
 }
 
 static void draw_overlay(lv_event_t *e)
@@ -378,4 +384,11 @@ void spectrum_meter_update(spectrum_meter_t *m, const float bands[SPECTRUM_BANDS
 lv_obj_t *spectrum_meter_object(spectrum_meter_t *m)
 {
     return m ? m->root : NULL;
+}
+
+int spectrum_meter_debug_lit(spectrum_meter_t *m)
+{
+    int n = 0;
+    for (int b = 0; m && b < SPECTRUM_BANDS; b++) n += m->lit_count[b];
+    return n;
 }

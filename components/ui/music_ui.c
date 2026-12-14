@@ -15,7 +15,10 @@
 #include "calendar_service.h"
 #include "silence_timer.h"
 #include "sdkconfig.h"
+#include <stdio.h>
 #include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -803,8 +806,33 @@ static void update_text(void) {
   }
   previous_line = snapshot.line_index;
 }
+// Diagnostics: dumps the screen at 1/4 scale (320x200 RGB565) over the console
+// as "SHOT <row> <hex>" lines; tools/screenshot.py turns it into a PNG.
+static void dump_screenshot(void) {
+  lv_draw_buf_t *shot = lv_snapshot_take(lv_screen_active(), LV_COLOR_FORMAT_RGB565);
+  if (!shot) {
+    ESP_LOGE(TAG, "SHOT failed: no memory");
+    return;
+  }
+  int w = shot->header.w, h = shot->header.h, stride = shot->header.stride;
+  printf("SHOT_BEGIN %d %d\n", w / 4, h / 4);
+  static char line[320 * 4 + 32];
+  for (int y = 0; y < h; y += 4) {
+    const uint16_t *row = (const uint16_t *)(shot->data + (size_t)y * stride);
+    int n = snprintf(line, sizeof(line), "SHOT %d ", y / 4);
+    for (int x = 0; x < w && n + 5 < (int)sizeof(line); x += 4)
+      n += snprintf(line + n, sizeof(line) - n, "%04x", row[x]);
+    printf("%s\n", line);
+    if ((y & 31) == 0)
+      vTaskDelay(1); // let the console drain and keep the watchdog fed
+  }
+  printf("SHOT_END\n");
+  lv_draw_buf_destroy(shot);
+}
 static void frame(lv_timer_t *t) {
   (void)t;
+  if (music_service_take_screenshot_request())
+    dump_screenshot();
   if (rebuild) {
     rebuild = false;
     build();
@@ -942,6 +970,15 @@ static void frame(lv_timer_t *t) {
     float seconds = (now - report_time) / 1000000.0f;
     ESP_LOGI(TAG, "render %.1f fps, updates %.1f Hz, silent %llds", rendered / seconds,
              updates / seconds, (long long)(silence_timer_step(&sleep_silence, now, false) / 1000000));
+    if (spectrum) {
+      audio_in_status_t st = audio_in_status();
+      float mx = -999;
+      for (int b = 0; b < SPECTRUM_BANDS; b++)
+        if (st.spectrum_db[b] > mx) mx = st.spectrum_db[b];
+      ESP_LOGI(TAG, "spectrum seq=%u max_band=%.1f dB rms=%.1f ref=%d lit=%d",
+               (unsigned)st.spectrum_seq, mx, st.level.rms_dbfs, cfg.vu_ref,
+               spectrum_meter_debug_lit(spectrum));
+    }
     report_time = now;
     rendered = updates = 0;
   }
