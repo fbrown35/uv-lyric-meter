@@ -1,4 +1,6 @@
 """USB Serial/JTAG connection that preserves control lines and disables hangup resets."""
+import glob
+import os
 import termios
 import serial
 
@@ -16,5 +18,14 @@ class NoResetSerial(serial.Serial):
         attributes[2] &= ~termios.HUPCL
         termios.tcsetattr(self.fileno(), termios.TCSANOW, attributes)
 
+def device_path():
+    # The usbmodem number changes with the Mac USB port; UV_PORT overrides.
+    if os.environ.get('UV_PORT'):
+        return os.environ['UV_PORT']
+    ports = sorted(glob.glob('/dev/cu.usbmodem*'))
+    if not ports:
+        raise SystemExit('Board not found: no /dev/cu.usbmodem* (check the USB cable)')
+    return ports[0]
+
 def open_device():
-    return NoResetSerial('/dev/cu.usbmodem83201',115200,timeout=.2)
+    return NoResetSerial(device_path(),115200,timeout=.2)

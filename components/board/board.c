@@ -430,7 +430,9 @@ esp_err_t board_display_start(board_display_t *out)
 
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     port_cfg.task_affinity = 0;         // SPEC 12.1: lvgl_task on core 0
-    port_cfg.task_stack = 8 * 1024;
+    // 20 KB: canvas drawing with radial gradients and shadows nests deeply
+    // (8 KB overflowed in lv_obj_get_style_prop, 2026-12-14).
+    port_cfg.task_stack = 20 * 1024;
     port_cfg.timer_period_ms = 5;
     ESP_RETURN_ON_ERROR(lvgl_port_init(&port_cfg), TAG, "lvgl port");
 

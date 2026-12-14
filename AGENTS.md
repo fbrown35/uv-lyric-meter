@@ -27,6 +27,18 @@
 - 10분 무음 잠자기 화면(시계/오늘 일정), 비공개 iCal URL은 NVS music/ical_url에만(tools/provision_calendar.py). URL 출력 금지.
 - 아직 보드 업로드/실기 확인 전. USB 끊김은 Mac 로그상 hardware connection lost(케이블/커넥터)였음.
 
+## 2026-12-14 추가 (업로드 전, 상세는 docs/progress.md)
+
+- 미터 스타일 3종: 0 아날로그(스킨 11), 1 디지털=LED 스펙트럼(테마 4), 2 카세트(테마 2). `analog_theme`은 아날로그 스킨(bit0-7)과
+  카세트 스킨(bit8-15)을 함께 담음. config_v1 구조 변경 금지(바꾸면 Wi-Fi/토큰 초기화).
+- 사용자 요청으로 참고 사진(상용 스트리머 화면)과 거의 같은 미터 모양. 로고/상표 글자는 넣지 않음. 저장소는 비공개 전환 예정.
+- 곡 인식은 Shazam(RapidAPI 무료 월500회) 우선, AudD는 토큰이 있을 때만 대체. RapidAPI 키는 NVS music/rapidapi_key, 출력 금지.
+
+- WiiM Ultra(10.0.1.5, NVS music/wiim_host) 연동: LinkPlay mTLS 공용 클라이언트 인증서 + 서버 인증서 고정. WiiM이 재생 중이면
+  마이크 인식 대신 WiiM 곡 정보/정확한 위치 사용(가사 지연은 MUSIC_SERVICE_WIIM_DELAY_MS, +6400 아님). 인증서 검증을 끄지 말 것.
+
+- 다음 업데이트 예정: 가사 집중 큰 글씨 볼드체(파티션 분할 계획은 docs/progress.md 마지막 섹션). 다운로드/파티션 변경은 사용자 확인 후.
+
 ## 사용자와 소통
 
 - 사용자에게 하는 설명·질문·요약은 **한국어**로 씁니다.

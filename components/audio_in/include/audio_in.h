@@ -8,6 +8,7 @@
 #include "driver/i2c_master.h"
 #include "esp_err.h"
 #include "level_meter.h"
+#include "spectrum.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +21,8 @@ typedef struct {
     level_result_t other;   // same block, the other I2S slot (diagnostics)
     uint64_t block_count;   // blocks processed since start
     uint32_t read_errors;   // failed I2S/codec reads
+    float spectrum_db[SPECTRUM_BANDS]; // latest 20-band spectrum (dB re full-scale sine)
+    uint32_t spectrum_seq;  // increments each time spectrum_db is refreshed (~50 Hz)
 } audio_in_status_t;
 
 // Configures the codec on the shared I2C bus, starts I2S capture and the audio task

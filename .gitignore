@@ -24,3 +24,11 @@ sdkconfig.idf6.old
 !.secrets.example.json
 sdkconfig.*
 !sdkconfig.defaults
+
+# Shazam integration build (separate from build-idf6)
+build-shazam/
+sdkconfig.shazam
+sdkconfig.shazam.old
+test_recognizer_extra/recognizer_extra_tests
+test_recognizer_extra/recognizer_extra_tests.dSYM/
+test_recognizer_extra/cJSON.o

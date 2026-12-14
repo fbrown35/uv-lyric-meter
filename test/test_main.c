@@ -8,6 +8,7 @@
 #include "level_meter.h"
 #include "vu_motion.h"
 #include "digital_motion.h"
+#include "spectrum.h"
 #include "display_scan.h"
 #include "lrc.h"
 #include "wav.h"
@@ -379,12 +380,65 @@ static void test_lyric_match(void)
     CHECK(lyric_candidate_score(&w3, "Unspecial", "Someone", 200, true, false) < 0);
 }
 
+static spectrum_t g_spec;
+static void spectrum_tone(double hz, double amp, float out[SPECTRUM_BANDS])
+{
+    spectrum_init(&g_spec, 48000);
+    int16_t blk[480];
+    for (int b = 0; b < 10; b++) {
+        for (int i = 0; i < 480; i++)
+            blk[i] = (int16_t)lrint(amp * 32767.0 * sin(2.0 * M_PI * hz * (b * 480 + i) / 48000.0));
+        spectrum_push(&g_spec, blk, 480);
+    }
+    CHECK(spectrum_compute(&g_spec, out) == 1);
+}
+
+static void test_spectrum(void)
+{
+    float out[SPECTRUM_BANDS];
+    spectrum_init(&g_spec, 48000);
+    CHECK(spectrum_compute(&g_spec, out) == 0); // not enough samples yet
+    for (int b = 0; b < SPECTRUM_BANDS; b++) {
+        CHECK(g_spec.lo[b] >= 1 && g_spec.hi[b] < SPECTRUM_FFT_N / 2 && g_spec.lo[b] <= g_spec.hi[b]);
+        if (b) CHECK(g_spec.lo[b] >= g_spec.lo[b - 1]);
+    }
+    spectrum_tone(620, 1.0, out);           // centre of band 8
+    CHECK_NEAR(out[8], 0.0, 0.6);
+    CHECK(out[3] < -40 && out[14] < -40);
+    spectrum_tone(4100, pow(10, -20 / 20.0), out);
+    CHECK_NEAR(out[14], -20.0, 0.6);
+    spectrum_tone(0, 0, out);
+    for (int b = 0; b < SPECTRUM_BANDS; b++) CHECK(out[b] == SPECTRUM_FLOOR_DB);
+
+    peak_fall_cfg_t c = {-60, 0.005f, 40, 0.5f, 120};
+    peak_fall_t p;
+    peak_fall_init(&p, -60);
+    for (int i = 0; i < 10; i++) peak_fall_step(&p, &c, 0, 0.01f);
+    CHECK(p.level > -1 && p.peak > -1);
+    for (int i = 0; i < 40; i++) peak_fall_step(&p, &c, -60, 0.01f); // 0.4 s: still held
+    CHECK(p.peak > -1);
+    CHECK(p.level < -10);                                            // bar released
+    for (int i = 0; i < 20; i++) peak_fall_step(&p, &c, -60, 0.01f); // hold over, 0.1 s falling
+    float after1 = p.peak;
+    for (int i = 0; i < 10; i++) peak_fall_step(&p, &c, -60, 0.01f);
+    float after2 = p.peak;
+    for (int i = 0; i < 10; i++) peak_fall_step(&p, &c, -60, 0.01f);
+    CHECK(after1 < -0.1f);
+    CHECK((after1 - after2) < (after2 - p.peak)); // accelerating fall
+    for (int i = 0; i < 300; i++) peak_fall_step(&p, &c, -60, 0.01f);
+    CHECK(p.peak == p.level && p.level == -60);
+    float old = p.peak;
+    peak_fall_step(&p, &c, NAN, 0.01f); CHECK(p.peak == old);
+    peak_fall_step(&p, &c, 0, -1);     CHECK(p.peak == old);
+}
+
 int main(void)
 {
     test_level_meter();
     test_audio_ring();
     test_vu_motion();
     test_digital_motion();
+    test_spectrum();
     test_lrc_wav();
     test_recognition_policy();
     test_display_scan();

@@ -2,7 +2,10 @@
 #include "esp_log.h"
 extern const uint8_t font_start[] asm("_binary_Pretendard_Regular_ttf_start");
 extern const uint8_t font_end[] asm("_binary_Pretendard_Regular_ttf_end");
-static lv_font_t *fonts[4], *clock_font;
+static lv_font_t *fonts[4];
+// Large sizes (lyrics focus, sleep clock) are created on first use; LVGL task only.
+static const int big_sizes[] = {64, 80, 96, 120};
+static lv_font_t *big_fonts[4];
 bool ui_font_init(void)
 {
     const int sizes[] = {14, 24, 32, 48};
@@ -19,11 +22,15 @@ bool ui_font_init(void)
 }
 const lv_font_t *ui_font(int size)
 {
-    if (size >= 100) { // sleep-screen clock, created on first use (LVGL task only)
-        if (!clock_font)
-            clock_font = lv_tiny_ttf_create_data(font_start, font_end - font_start, 120);
-        if (clock_font)
-            return clock_font;
+    if (size > 48) {
+        int i = 0;
+        while (i < 3 && big_sizes[i] < size) i++;
+        if (!big_fonts[i]) {
+            big_fonts[i] = lv_tiny_ttf_create_data(font_start, font_end - font_start, big_sizes[i]);
+            if (big_fonts[i]) big_fonts[i]->fallback = &lv_font_montserrat_48;
+            else ESP_LOGE("ui_font", "Unable to allocate Pretendard font %d", big_sizes[i]);
+        }
+        if (big_fonts[i]) return big_fonts[i];
     }
     int i = size <= 14 ? 0 : (size <= 24 ? 1 : (size <= 32 ? 2 : 3));
     return fonts[i] ? fonts[i] : &lv_font_montserrat_24;

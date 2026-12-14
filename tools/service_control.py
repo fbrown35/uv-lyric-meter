@@ -10,7 +10,7 @@ while time.time()<end:
     pending+=port.read(65536)
     if b'CONTROL_OK' in pending and (args.command!='CALENDAR_REFRESH' or b'CALENDAR fetch' in pending):
         for line in pending.splitlines():
-            for marker in (b'SERVICE_DIAG',b'SERVICE_MEMORY',b'BOOT_HISTORY',b'CALENDAR fetch',b'CRASH_CLEAR',b'CRASH',b'FLASH_TEST',b'Manual recognition requested',b'CONTROL_OK'):
+            for marker in (b'SERVICE_DIAG',b'SERVICE_MEMORY',b'SERVICE_RECOG',b'BOOT_HISTORY',b'CALENDAR fetch',b'CRASH_CLEAR',b'CRASH',b'FLASH_TEST',b'Manual recognition requested',b'CONTROL_OK'):
                 position=line.find(marker)
                 if position>=0:
                     start=line.rfind(b'I (',0,position)

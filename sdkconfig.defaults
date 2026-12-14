@@ -86,3 +86,6 @@ CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
 # cache tree and eviction double-frees (core dump 2026-12-01: tlsf_free assert in
 # taskLVGL via tiny_ttf_kerning_cache_free_cb). 0 = kerning computed directly.
 CONFIG_LV_TINY_TTF_CACHE_KERNING_CNT=0
+
+# Radial gradients for the analog meter faces (drawn once into cached canvases)
+CONFIG_LV_USE_DRAW_SW_COMPLEX_GRADIENTS=y

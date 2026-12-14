@@ -440,3 +440,123 @@
 - 사용자가 .secrets.json에 google_ical_url 입력(형식만 검사: https/calendar.google.com/.ics/공백 없음, 값 미출력, 권한 0600 유지). tools/provision_calendar.py로 NVS 저장 CALENDAR_OK.
 - CONTROL CALENDAR_REFRESH 추가(calendar_service_refresh; 로그는 상태와 개수만, URL/일정 제목 미출력). service_control.py가 CALENDAR fetch 줄까지 대기.
 - 실기: CALENDAR fetch err=ESP_OK http=200(chunked) today=0. Mac에서 같은 피드를 같은 ical_day.c로 개수만 검증: 16 VEVENT, RRULE 0, 마지막 일정 2026-11-04, 12/1~12/3 일정 0건(실제와 일치). 11/1~11/4는 원본 DTSTART 각1건 = 파서 각1건. 따라서 오늘 화면의 “오늘 남은 일정이 없어요”는 정상. 실제 일정 행 표시 화면은 오늘 일정이 생기면 사진 확인 필요.
+
+## 2026-12-14 — Shazam(RapidAPI apidojo) 무료 인식 추가, AudD는 대체용 (업로드 전)
+
+- 순서: RapidAPI 키가 NVS에 있으면 Shazam `POST https://shazam.p.rapidapi.com/songs/v2/detect?timezone=Asia%2FSeoul&locale=ko-KR`
+  (헤더 X-RapidAPI-Key/X-RapidAPI-Host/Content-Type: text/plain, 본문 = 44.1kHz 모노 s16le 원시 PCM 5초(441000B)의 base64).
+  HTTP 429/403/401 또는 월 한도(로컬 480회) 도달 시 Shazam을 1시간 쉬고, **AudD 토큰이 있을 때만** 같은 녹음으로 AudD 호출. 없으면 한국어 상태 문구.
+  일치 없음/5xx/연결 실패는 AudD로 넘기지 않음(유료 요청 절약). TLS 인증서 번들 검증 유지.
+- 응답 매핑: track.title→제목, subtitle→가수, sections[].metadata[] 중 Album/앨범→앨범, Released/발매일→발매, images.coverart(주)/coverarthq(대체)→표지,
+  matches[0].offset(초)→AudD timecode와 같은 위치(업로드한 5초 구간의 시작 시각 기준). matches 비어 있음=곡 없음. Shazam은 곡 길이/Apple·Spotify 대체 표기가 없음.
+- 새 파일: components/recognizer/pcm_resample.c(147/160 다상 windowed-sinc, 512샘플마다 yield), shazam_parse.c(cJSON 방어적 추출),
+  components/music_service/Kconfig(Shazam 간격/재시도/월 한도/정지 시간), test_recognizer_extra/(별도 Makefile, ASan/UBSan).
+- 변경: music_service.c(request를 shazam_request/audd_request/apply_match로 분리, LRCLIB get에서 빈 album_name 생략, DIAG에 SERVICE_RECOG 줄),
+  app_settings(NVS music/rapidapi_key 별도 저장 — config_v1 구조 불변, PROVISION에 선택 필드 rapidapi_key, quota 네임스페이스 월별 카운터),
+  tools/provision.py(rapidapi_key 지원, audd_token 빈 값 허용), tools/service_control.py, .secrets.example.json, .gitignore.
+- 요청 절약(키가 있을 때만): 주기 재확인 = max(사용자 interval_s, 600초). 가사 종료 후 다음 곡 재시도 8/15초 → 30초, 최대 4회 뒤 주기 재확인으로 넘어감.
+  무음 중 요청 생략은 기존대로. 수동 버튼과 가사 종료 즉시 인식은 그대로. AudD만 쓰는 경우 동작은 기존과 같음.
+- 확인: `make -C test_recognizer_extra` 653 checks 통과(1kHz 최대오차 4.8LSB, 23kHz 앨리어싱 -46.6dB, 잘린 JSON 전 구간 ASan 무사).
+  `idf.py -B build-shazam -D SDKCONFIG=sdkconfig.shazam build` 성공, 수정 파일 경고 0, 앱 0x4610d0(27% 여유).
+- 미확인: 실제 키가 없어 Shazam 실호출/응답 형식(특히 ko-KR 로케일의 metadata 제목 문구), offset 기준점과 가사 싱크(+6400ms는 AudD 기준으로 맞춘 값),
+  429/403 실제 반환 여부, 보드 업로드/실기 모두 미검증. 설정 화면(ui)은 아직 AudD 토큰만 편집하며 RapidAPI 키는 provision.py로만 넣을 수 있음.
+
+## 2026-12-14 — 사진 스타일 미터·LED 스펙트럼·카세트 (업로드 전)
+
+사용자 요청: 참고 사진(상용 스트리머의 VU/스펙트럼 화면)과 거의 같은 모습, 피크 낙하 애니메이션, 카세트 애니메이션.
+저장소는 사용자가 비공개로 전환 예정. 로고·상표 글자는 넣지 않음.
+
+**바뀐 파일**
+- `level_meter/spectrum.c`(순수 C): 2048점 FFT(Hann, 48kHz), 20개 로그 대역(50Hz~20kHz, 사진의 눈금과 같은 값),
+  풀스케일 사인 = 0dB 기준. `peak_fall_t`: 빠른 상승, 선형 하강, 피크 캡 홀드 후 **중력 가속 낙하**.
+- `audio_in`: 10ms 블록 2개마다(약 50Hz) 스펙트럼 계산, `audio_in_status_t.spectrum_db[20]`. 작업 버퍼 약 40KB는 PSRAM.
+- `ui/spectrum_meter.c`: 디지털 스타일을 L/R 막대 2줄에서 LED 스펙트럼으로 교체. 테마 4종(모노, 레인보우,
+  그리드+좌우 세로 L/R 캡슐, 퍼플+청록 피크). 정적 배경과 '모두 켜진' 비트맵을 캐시하고 막대마다 잘라 보여 줘서 바뀐 줄만 다시 그림.
+  아래 L/R 가로 막대(마이크가 하나라 같은 값).
+- `ui/analog_meter.c`: 스킨 11종(앰버, 블랙 아크, 크림 패널, 블루 돔, 시안, 라운드, 그린 니들, 피치, 라이트, 그린 아크(모노 1개), 오렌지).
+  방사형 그라데이션을 위해 `CONFIG_LV_USE_DRAW_SW_COMPLEX_GRADIENTS=y`(정적 캔버스에서만 사용).
+- `ui/cassette.c`: 카세트 스타일(블랙/클리어). 테이프 팩 반지름이 곡 진행률(position/duration)에 따라 왼쪽→오른쪽으로 이동,
+  릴 회전 속도 = 테이프 속도/팩 반지름, 소리가 있을 때만 회전. 길이를 모르면 4분에 걸쳐 천천히 이동. 라벨에 제목·가수.
+- `ui/music_ui.c`: 스타일 3종(아날로그/디지털/카세트) 순환(버튼, 두 번 탭), 테마는 버튼·세로 밀기로 순환.
+  `digital_meter.c` 삭제.
+- `app_settings valid()`: style<3, digital_theme<4, analog_theme = 아날로그 스킨(bit0-7, <11) | 카세트 스킨(bit8-15, <2).
+  `config_v1` 블롭 크기·구조는 그대로(Wi-Fi/토큰 설정 유지).
+- Shazam(RapidAPI) 인식: 별도 섹션 참고.
+
+**확인한 내용**
+- 호스트 테스트 통과: 620Hz/4.1kHz 사인이 해당 대역에서 0/−20dB ±0.6dB, 먼 대역 −40dB 미만, 무음은 바닥값,
+  피크 캡 홀드 0.45초 뒤 낙하 거리가 구간마다 늘어남(가속), NaN/음수 dt 무시.
+- IDF 6.0.2 빌드 통과, 새 경고 없음, 앱 0x463080(27% 여유).
+
+**남은 문제**
+- 보드 미연결로 업로드/실기 미확인. 화면 사진으로 스킨별 모양, 스펙트럼 높이 보정(현재 대역 창 vu_ref−42 ~ vu_ref+3dB), fps 확인 필요.
+- 이전 NVS의 analog_theme 0~4는 새 스킨 0~4로 그대로 읽힘(이름은 바뀜). digital_theme 0~2도 그대로 유효.
+
+## 2026-12-14 — 실기 피드백 반영 (업로드 완료)
+
+- 사진 피드백: 피치 스킨의 큰 "dB"가 피벗 덮개와 겹침, "+3" 잘림 → 덮개 스킨은 큰 dB 생략, 눈금+글자가 폭 안에 들어오도록 반지름 자동 축소.
+- 블루 돔이 알약 모양 → 위쪽 반원 + 평평한 아래(잘라낸 하반부, 어두운 받침과 파란 가장자리 빛), 양끝 −/+, 아래 가운데 흰 dB.
+- 피치/라이트를 참고 사진처럼 **일자 눈금 막대**로 교체: 굵은 검은 막대, 오른쪽 과부하(빨강/흰색), 바늘 방향으로 기운 눈금,
+  막대 아래 흰 dB, 아래 줄무늬, 하단 **검은 반원 + 실버 허브**(CAP_BLACK). 바늘은 막대 위 60px까지 길게.
+- 입체감: 모든 스킨에 바늘 그림자(오른쪽 아래 4/6px, 반투명), 눈금 호/막대/틱 그림자, 테두리 위·왼쪽 하이라이트, 유리 안쪽 상단 그림자.
+- 카세트 재작성: 숯색 본체+몰딩 선, 나사 5개, 라벨(위 "PCM 48kHz", 아래 "제목 · 가수", 오른쪽 절반 앨범 대표색 그라데이션),
+  흰 림+바큇살 6개+가운데 구멍 릴, 눈금 있는 창, 사다리꼴 하단(구멍 4개), 아래 모서리 동심원, 양옆 호박색 L/R LED 열.
+- **크래시 수정**: 새 그림 코드에서 taskLVGL 스택 오버플로(Stack protection fault, lv_obj_get_style_prop) → LVGL 태스크 스택 8KB→20KB.
+- **성능 수정**: 막대/캡/LED를 각각 객체로 두면 한 프레임에 무효 영역이 32개를 넘어 LVGL이 화면 전체를 다시 그림(스펙트럼 약 9fps).
+  스펙트럼·카세트 LED를 하나의 그리기 객체로 바꾸고 막대마다 한 영역만 무효화 → 스펙트럼 25~45fps, 카세트 17~30fps(조용한 방).
+- tools: `serial_link.py`가 /dev/cu.usbmodem* 자동 선택(UV_PORT로 지정 가능), `set_option.py`에 style 0~2/테마 옵션,
+  `theme_sweep.py`로 전체 스킨 순회(오류·fps). 17종×화면2종 오류 0.
+- 남은 일: 스킨별 사진 확인, 카세트 회전 시 fps(17) 개선 여지, WiiM 연동(아래 조사).
+
+## 2026-12-14 — WiiM Ultra 연동 (업로드·실기 확인)
+
+- mDNS(_linkplay._tcp)로 WiiM Ultra 발견: `WiiM-Ultra.local` = 10.0.1.5(DHCP 예약 권장). HTTP 80 닫힘, HTTPS 443만 열림.
+  최신 펌웨어는 **LinkPlay 공용 클라이언트 인증서(mTLS)**가 없으면 빈 응답. python-linkplay 공개 인증서로 getPlayerStatus/getMetaInfo 응답 확인.
+- `recognizer/wiim_parse.c`(순수 C, 호스트/ASan 테스트): getPlayerStatus(상태, curpos/totlen ms, Title/Artist/Album 16진수 UTF-8),
+  getMetaInfo(제목·가수·앨범·albumArtURI·샘플레이트), "unknow/un_known/Unknown" → 빈 값, 키 뒤 공백 허용, UTF-8 경계 자르기.
+- `music_service.c`: 1초마다 getPlayerStatus. 재생/일시정지 + 곡 정보가 있으면 WiiM이 곡을 공급(마이크 인식 중지).
+  곡이 바뀌면 getMetaInfo → apply_match(exact): LRCLIB 가사(정확한 곡 길이), 표지는 WiiM 주소(https) 또는 iTunes 검색 API(무료).
+  같은 곡이면 400ms 이상 어긋나거나 일시정지일 때 위치 재동기화. 위치는 왕복 시간의 절반으로 보정.
+  WiiM 곡은 lyric_delay_ms(+6400, 마이크 인식용) 대신 `MUSIC_SERVICE_WIIM_DELAY_MS`(기본 0) 적용.
+  정지·곡 정보 없음(라인 입력 등)·연결 실패 시 마이크 인식(Shazam/AudD)으로 자동 복귀, 실패 시 2→10초 백오프.
+- 서버 인증서 고정(검증 유지, CN 검사만 생략: 인증서 CN이 www.linkplay.com). 만료 2028-11-11 — 펌웨어 갱신으로 바뀌면 `certs/wiim_server.pem` 교체 필요.
+- 설정: NVS music/wiim_host, USB `WIIM {"host":"…"}`, `python tools/set_wiim.py 10.0.1.5`(`--clear`로 해제).
+- 실기: Spotify 재생 "10/10 – MRCH" → `SERVICE_TRACK … lyrics=1 art=1 status=WiiM · 시간 가사`, render 31~35fps.
+- 남은 일: 화면에서 가사 싱크 육안 확인(필요 시 WIIM_DELAY_MS 조정), 곡 넘김/일시정지/탐색 동작 확인, WiiM IP 바뀜 대비(DHCP 예약 또는 mDNS 해석).
+- 실기 싱크: 사용자 "가사가 3초 빠름". WiiM curpos는 0.1초 단위로 정확(맥에서 16회 측정, 실제 시간과 ±0.1초)하므로
+  출력 지연 또는 LRCLIB 가사 버전 차이로 판단. WiiM 지연을 NVS music/wiim_delay(기본 Kconfig 0)로 옮겨 **+3000ms 저장**.
+  설정 화면 '가사 지연' ±0.1초 버튼은 WiiM 재생 중이면 WiiM 지연을 조정("가사 지연(WiiM)"), 아니면 기존 마이크용 지연(+6400) 조정.
+  `python tools/set_wiim.py --delay-ms 3000`으로도 설정. 곡마다 가사 버전이 달라 차이가 날 수 있음.
+- 2차 싱크 신고 "10초 빠름" 조사: 보드 위치와 WiiM curpos 동시 비교 → 0.3초 이내 일치(203.97 s vs 203.7 s). 원인은 해당 곡
+  ("잘 지내자, 우리")이 LRCLIB에 **일반(시간 없는) 가사**만 있어 인식 시점부터 5초/줄로 넘어간 것.
+  수정: get이 일반 가사만 주면 search로 시간 가사 항목을 한 번 더 찾음. 그래도 일반 가사면 WiiM의 정확한 위치/길이로
+  곡 전체에 비례해 줄을 넘김. WiiM 곡에는 이전 AudD 대체 표기를 쓰지 않도록 초기화. CONTROL DIAG에 SERVICE_POS(raw 위치, exact, wiim_delay, 줄 수) 추가.
+  실기: "The Ultimate Sin – Ozzy Osbourne" 시간 가사 수신(33줄), 위치 85.0 s.
+- 3차 싱크 신고: "The Ultimate Sin"은 +3000ms에서 "가사가 3초 늦음" → 이 곡은 지연 0이 맞음. 앞 곡 "10/10"은 0에서 3초 빠름.
+  즉 WiiM 위치는 정확하고 **곡마다 LRCLIB 가사 시간이 ±3초 정도 다름**(출력 지연 아님). WiiM 지연을 0으로 되돌림.
+  곡별 차이를 줄이려면 곡 단위 보정(설정 버튼이 현재 곡에만 적용, 최근 20곡 캐시에 기억)을 검토.
+
+## 2026-12-14 — 정보 없는 음악이면 자동 '미터' 화면
+
+- 요청: 마이크로 음악이 들리는데 곡 정보·앨범 아트·가사가 모두 없으면 자동으로 미터만 표시.
+- `music_ui.c`: `shown_screen()`가 화면 배치를 결정. 무음 타이머(지속 소리 EMA)가 음악으로 판단하고 정보가 없는 상태가 3초 지속되면
+  `auto_meter` → 미터 화면, 제목 "미터 (자동)". 저장된 cfg.screen은 바꾸지 않음. 곡 정보/아트/가사가 생기거나 음악이 멈추면 즉시 원래 화면.
+  자동 미터 중 사용자가 화면을 바꾸면 다음 곡(track_id 변경) 또는 무음까지 자동 전환 중지. 설정 화면·잠자기 중에는 동작 안 함.
+- 실기: WiiM 주소를 잠시 지우고 재시작 → 음악 시작 3초 뒤 "Auto meter on"(저장 화면=가사 집중 유지),
+  WiiM 주소 복원 → 곡 수신 즉시 "Auto meter off", 원래 화면 복귀. WiiM 주소 10.0.1.5·지연 0 복원 확인.
+
+## 2026-12-14 — 가사 집중: 현재 줄을 들어가는 가장 큰 글씨로
+
+- `ui_font.c`: 64/80/96/120px Pretendard를 처음 필요할 때 생성(LVGL 태스크 전용, 이후 캐시). 잠자기 시계 120px도 같은 경로.
+- `music_ui.c` 가사 집중: 현재 줄 칸 1200×360(y 150~510). 줄이 바뀔 때마다 120→96→80→64→48→32 순으로
+  `lv_text_get_size`(줄바꿈 포함)를 재서 칸에 들어가는 가장 큰 크기 선택, 세로 가운데 정렬. 이전/다음 줄은 32px로 칸 위·아래,
+  앨범 아트 130px·제목은 아래(y 590/640)로 이동. 줄 전환 슬라이드 애니메이션 유지.
+- 실기: 업로드 후 가사 집중 화면에서 WiiM 시간 가사 표시 중 오류·패닉 없음(정지 화면이라 render fps는 낮은 것이 정상).
+
+## 다음 업데이트 예정 — 가사 큰 글씨 볼드체 (사용자 요청, 2026-12-14 보류)
+
+- 계획: Pretendard-Bold.ttf(약 2.7MB, OFL, orioncactus/pretendard v1.3.9 `dist/public/static/alternative/`)를
+  앱(남은 약 1.6MB)에 넣지 않고, 비어 있는 storage(9MB, 코드에서 미사용)를 `fonts` 4MB(0x610000, data 서브타입 0x40) + `storage` 5MB로 나눠 원본 TTF를 기록.
+  런타임에 esp_partition_find("fonts") + esp_partition_mmap → lv_tiny_ttf_create_data로 64~120px(가사 집중 현재 줄)만 볼드 사용.
+  nvs/phy/factory/coredump 오프셋은 그대로라 설정·자격 증명 유지. 파티션 표+폰트 영역 기록은 전체 flash 필요.
+- 필요한 승인: 폰트 다운로드, 파티션 표 변경(둘 다 사용자 확인 후). tools/build_font.py에 Bold 설치/검증 추가.
