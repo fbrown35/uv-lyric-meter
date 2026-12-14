@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include "app_settings.h"
 #include "cJSON.h"
 #include "driver/usb_serial_jtag.h"
@@ -12,15 +13,37 @@
 #include <string.h>
 
 static app_config_t config;
+esp_err_t app_settings_flash_test(void) {
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open("diag", NVS_READWRITE, &handle);
+  if (err != ESP_OK) return err;
+  uint8_t probe[1024];
+  for (int i = 0; i < 12 && err == ESP_OK; i++) {
+    memset(probe, i, sizeof(probe));
+    err = nvs_set_blob(handle, "flash_probe", probe, sizeof(probe));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+  esp_err_t cleanup = nvs_erase_key(handle, "flash_probe");
+  if (cleanup == ESP_OK) cleanup = nvs_commit(handle);
+  nvs_close(handle);
+  return err == ESP_OK ? cleanup : err;
+}
 static SemaphoreHandle_t mutex;
+static atomic_int wiim_delay_ms = CONFIG_MUSIC_SERVICE_WIIM_DELAY_MS;
+static atomic_bool rapidapi_key_set;
 static _Atomic(app_control_handler_t) control_handler;
 void app_settings_register_control(app_control_handler_t handler) {
   atomic_store(&control_handler, handler);
 }
 static bool valid(const app_config_t *c) {
   return c && c->version == 1 && c->screen >= 0 && c->screen < 4 &&
-         c->style >= 0 && c->style < 2 && c->analog_theme >= 0 &&
-         c->analog_theme < 5 && c->digital_theme >= 0 && c->digital_theme < 3 &&
+         // style: 0 analog, 1 LED spectrum, 2 cassette. analog_theme packs the
+         // analog skin in bits 0-7 and the cassette skin in bits 8-15 so the
+         // stored config_v1 blob layout (and Wi-Fi/token fields) stay unchanged.
+         c->style >= 0 && c->style < 3 && c->analog_theme >= 0 &&
+         (c->analog_theme & 0xFF) < 11 && (c->analog_theme >> 8) < 2 &&
+         c->digital_theme >= 0 && c->digital_theme < 4 &&
          c->vu_ref >= -60 && c->vu_ref <= 0 && c->lyric_delay_ms >= -10000 &&
          c->lyric_delay_ms <= 10000 && c->interval_s >= 30 &&
          c->interval_s <= 600 && c->brightness >= 5 && c->brightness <= 100 &&
@@ -53,6 +76,18 @@ esp_err_t app_settings_init(void) {
       bytes == sizeof(stored) && valid(&stored))
     config = stored;
   nvs_close(nvs);
+  {
+    int32_t d;
+    nvs_handle_t h;
+    if (nvs_open("music", NVS_READONLY, &h) == ESP_OK) {
+      if (nvs_get_i32(h, "wiim_delay", &d) == ESP_OK && d >= -10000 && d <= 10000)
+        atomic_store(&wiim_delay_ms, d);
+      nvs_close(h);
+    }
+  }
+  char key[APP_RAPIDAPI_KEY_CAP];
+  atomic_store(&rapidapi_key_set, app_settings_get_rapidapi_key(key, sizeof(key)));
+  memset(key, 0, sizeof(key));
   return ESP_OK;
 }
 app_config_t app_settings_get(void) {
@@ -123,6 +158,148 @@ static bool public_options(cJSON *j, app_config_t *c) {
   }
   return true;
 }
+bool app_settings_get_ical_url(char *out, size_t cap) {
+  nvs_handle_t nvs;
+  size_t n = cap;
+  out[0] = 0;
+  if (nvs_open("music", NVS_READONLY, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = nvs_get_str(nvs, "ical_url", out, &n);
+  nvs_close(nvs);
+  if (err != ESP_OK)
+    out[0] = 0;
+  return err == ESP_OK && strncmp(out, "https://", 8) == 0;
+}
+int app_settings_get_wiim_delay(void) { return atomic_load(&wiim_delay_ms); }
+esp_err_t app_settings_set_wiim_delay(int ms) {
+  if (ms < -10000 || ms > 10000)
+    return ESP_ERR_INVALID_ARG;
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("music", NVS_READWRITE, &nvs);
+  if (err == ESP_OK) {
+    err = nvs_set_i32(nvs, "wiim_delay", ms);
+    if (err == ESP_OK)
+      err = nvs_commit(nvs);
+    nvs_close(nvs);
+  }
+  if (err == ESP_OK)
+    atomic_store(&wiim_delay_ms, ms);
+  return err;
+}
+bool app_settings_get_wiim_host(char *out, size_t cap) {
+  nvs_handle_t nvs;
+  size_t n = cap;
+  out[0] = 0;
+  if (nvs_open("music", NVS_READONLY, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = nvs_get_str(nvs, "wiim_host", out, &n);
+  nvs_close(nvs);
+  if (err != ESP_OK)
+    out[0] = 0;
+  return err == ESP_OK && out[0];
+}
+// Host names / IPv4 only: letters, digits, '.', '-'.
+static bool store_wiim_host(const char *host) {
+  size_t len = strlen(host);
+  if (len >= 64)
+    return false;
+  for (const char *p = host; *p; p++)
+    if (!(isalnum((unsigned char)*p) || *p == '.' || *p == '-'))
+      return false;
+  nvs_handle_t nvs;
+  if (nvs_open("music", NVS_READWRITE, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = len ? nvs_set_str(nvs, "wiim_host", host)
+                      : nvs_erase_key(nvs, "wiim_host");
+  if (err == ESP_ERR_NVS_NOT_FOUND)
+    err = ESP_OK;
+  if (err == ESP_OK)
+    err = nvs_commit(nvs);
+  nvs_close(nvs);
+  return err == ESP_OK;
+}
+bool app_settings_has_rapidapi_key(void) { return atomic_load(&rapidapi_key_set); }
+// RapidAPI keys are short printable ASCII tokens without spaces.
+static bool rapidapi_key_valid(const char *key) {
+  size_t len = strlen(key);
+  if (len < 16 || len >= APP_RAPIDAPI_KEY_CAP)
+    return false;
+  for (const char *p = key; *p; p++)
+    if (*p <= ' ' || *p > '~')
+      return false;
+  return true;
+}
+bool app_settings_get_rapidapi_key(char *out, size_t cap) {
+  nvs_handle_t nvs;
+  size_t n = cap;
+  out[0] = 0;
+  if (nvs_open("music", NVS_READONLY, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = nvs_get_str(nvs, "rapidapi_key", out, &n);
+  nvs_close(nvs);
+  if (err != ESP_OK || !rapidapi_key_valid(out)) {
+    memset(out, 0, cap);
+    return false;
+  }
+  return true;
+}
+// Stores (or with an empty string, removes) the RapidAPI Shazam key. Kept out
+// of the config_v1 blob so the stored settings layout does not change.
+static bool store_rapidapi_key(const char *key) {
+  size_t len = strlen(key);
+  if (len && !rapidapi_key_valid(key))
+    return false;
+  nvs_handle_t nvs;
+  if (nvs_open("music", NVS_READWRITE, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = len ? nvs_set_str(nvs, "rapidapi_key", key)
+                      : nvs_erase_key(nvs, "rapidapi_key");
+  if (err == ESP_ERR_NVS_NOT_FOUND)
+    err = ESP_OK;
+  if (err == ESP_OK)
+    err = nvs_commit(nvs);
+  nvs_close(nvs);
+  if (err == ESP_OK)
+    atomic_store(&rapidapi_key_set, len != 0);
+  return err == ESP_OK;
+}
+// Shazam request counter per calendar month in its own namespace (no secrets).
+unsigned app_settings_shazam_usage(int yyyymm, bool add_one) {
+  nvs_handle_t nvs;
+  if (nvs_open("quota", add_one ? NVS_READWRITE : NVS_READONLY, &nvs) != ESP_OK)
+    return add_one ? 1 : 0;
+  int32_t month = 0;
+  uint32_t count = 0;
+  if (nvs_get_i32(nvs, "shz_month", &month) != ESP_OK || month != yyyymm ||
+      nvs_get_u32(nvs, "shz_count", &count) != ESP_OK)
+    count = 0;
+  if (add_one) {
+    count++;
+    if (nvs_set_i32(nvs, "shz_month", yyyymm) == ESP_OK &&
+        nvs_set_u32(nvs, "shz_count", count) == ESP_OK)
+      nvs_commit(nvs);
+  }
+  nvs_close(nvs);
+  return count;
+}
+// Stores (or with an empty string, removes) the private calendar URL.
+static bool store_ical_url(const char *url) {
+  size_t len = strlen(url);
+  if (len && (len >= 512 || strncmp(url, "https://", 8) != 0 ||
+              strpbrk(url, " \r\n\t")))
+    return false;
+  nvs_handle_t nvs;
+  if (nvs_open("music", NVS_READWRITE, &nvs) != ESP_OK)
+    return false;
+  esp_err_t err = len ? nvs_set_str(nvs, "ical_url", url)
+                      : nvs_erase_key(nvs, "ical_url");
+  if (err == ESP_ERR_NVS_NOT_FOUND)
+    err = ESP_OK;
+  if (err == ESP_OK)
+    err = nvs_commit(nvs);
+  nvs_close(nvs);
+  return err == ESP_OK;
+}
 static void provision(void *unused) {
   (void)unused;
   char line[1600];
@@ -151,6 +328,10 @@ static void provision(void *unused) {
           string_field(j, "wifi_password", c.wifi_password,
                        sizeof(c.wifi_password)) &&
           string_field(j, "audd_token", c.audd_token, sizeof(c.audd_token));
+      // Optional: present -> store (empty string removes), absent -> unchanged.
+      cJSON *key = cJSON_GetObjectItemCaseSensitive(j, "rapidapi_key");
+      if (ok && key)
+        ok = cJSON_IsString(key) && store_rapidapi_key(key->valuestring);
       if (ok)
         ok = app_settings_set(&c) == ESP_OK;
       cJSON_Delete(j);
@@ -158,6 +339,26 @@ static void provision(void *unused) {
       // Never log received lines or credentials. The host waits for this fixed
       // acknowledgement.
       ESP_LOGI("provision", "%s", ok ? "PROVISION_OK" : "PROVISION_FAILED");
+    }
+    if (!overflow && strncmp(line, "CALENDAR ", 9) == 0) {
+      cJSON *j = cJSON_Parse(line + 9);
+      cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "ical_url");
+      bool ok = cJSON_IsString(v) && store_ical_url(v->valuestring);
+      cJSON_Delete(j);
+      // Never log the URL; it grants read access to the calendar.
+      ESP_LOGI("provision", "%s", ok ? "CALENDAR_OK" : "CALENDAR_FAILED");
+    }
+    if (!overflow && strncmp(line, "WIIM ", 5) == 0) {
+      cJSON *j = cJSON_Parse(line + 5);
+      cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "host");
+      cJSON *dly = cJSON_GetObjectItemCaseSensitive(j, "delay_ms");
+      bool ok = (v || dly) && (!v || (cJSON_IsString(v) && store_wiim_host(v->valuestring))) &&
+                (!dly || (cJSON_IsNumber(dly) && app_settings_set_wiim_delay(dly->valueint) == ESP_OK));
+      cJSON_Delete(j);
+      char host[64];
+      app_settings_get_wiim_host(host, sizeof(host));
+      ESP_LOGI("provision", "%s host=%s delay_ms=%d", ok ? "WIIM_OK" : "WIIM_FAILED",
+               host[0] ? host : "(none)", app_settings_get_wiim_delay());
     }
     if (!overflow && strncmp(line, "SETTINGS ", 9) == 0) {
       cJSON *j = cJSON_Parse(line + 9);

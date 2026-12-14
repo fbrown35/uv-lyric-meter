@@ -1,0 +1,61 @@
+menu "Song recognition (Shazam / AudD)"
+
+    config MUSIC_SERVICE_SHAZAM_MIN_INTERVAL_S
+        int "Minimum periodic re-check interval while using Shazam (s)"
+        default 600
+        range 30 3600
+        help
+            The RapidAPI Shazam BASIC plan allows 500 requests per month.
+            While a RapidAPI key is stored, the periodic re-check uses
+            max(user interval_s, this value). AudD-only devices keep interval_s.
+            Next-track recognition at the end of lyrics and the manual button
+            are not delayed by this value.
+
+    config MUSIC_SERVICE_SHAZAM_CLIP_S
+        int "Shazam sample length (s)"
+        default 5
+        range 3 5
+        help
+            44.1 kHz mono s16le raw PCM; 5 s = 441000 bytes, under the documented
+            500 KB raw limit (apidojo docs: 3-5 s is enough).
+
+    config MUSIC_SERVICE_SHAZAM_NEXT_TRACK_RETRY_S
+        int "Shazam next-track retry spacing (s)"
+        default 30
+        range 8 600
+        help
+            After the lyrics end, failed or "same song" attempts are retried at
+            this spacing (AudD keeps 8/15 s) so speech or a long outro cannot
+            burn the monthly quota.
+
+    config MUSIC_SERVICE_SHAZAM_NEXT_TRACK_MAX_TRIES
+        int "Shazam next-track attempts before falling back to periodic"
+        default 4
+        range 1 20
+
+    config MUSIC_SERVICE_SHAZAM_MONTHLY_LIMIT
+        int "Local Shazam requests per calendar month before stopping (0 = off)"
+        default 480
+        range 0 100000
+        help
+            Counted in NVS (namespace quota). When reached the device behaves as
+            if RapidAPI returned 429: AudD is used only if a token is stored,
+            otherwise a status message is shown. RapidAPI's own period starts on
+            the subscription date, so this calendar-month counter is a safety net
+            below the 500 hard limit, not an exact mirror of it.
+
+    config MUSIC_SERVICE_SHAZAM_BLOCK_S
+        int "Pause Shazam after HTTP 401/403/429 (s)"
+        default 3600
+        range 60 86400
+
+    config MUSIC_SERVICE_WIIM_DELAY_MS
+        int "Lyric delay when the track comes from a WiiM streamer (ms)"
+        default 0
+        range -3000 3000
+        help
+            The WiiM reports its own playback position, so the large delay used
+            for microphone recognition (lyric_delay_ms) does not apply. Positive
+            values show lyrics later (e.g. to cover an external DAC/amp delay).
+
+endmenu

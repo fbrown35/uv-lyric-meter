@@ -8,12 +8,16 @@
 #include "level_meter.h"
 #include "vu_motion.h"
 #include "digital_motion.h"
+#include "spectrum.h"
 #include "display_scan.h"
 #include "lrc.h"
 #include "wav.h"
 #include "pcm_prepare.h"
 #include "image_pixels.h"
 #include "recog_retry.h"
+#include "ical_day.h"
+#include "silence_timer.h"
+#include "lyric_match.h"
 
 static int g_failures;
 
@@ -286,15 +290,161 @@ static void test_recognition_policy(void)
     CHECK(lrc_parse(&doc,"plain lyrics"));CHECK(lrc_end_ms(&doc,20000)==20000);
 }
 
+static void test_ical_day(void)
+{
+    const int kst = 9 * 3600;
+    int64_t day = ical_days_from_civil(2026, 12, 1) * 86400 - kst;
+    static const char ics[] =
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Asia/Seoul:20261201T100000\r\n"
+        "DTEND;TZID=Asia/Seoul:20261201T110000\r\nSUMMARY:\xED\x9A\x8C\xEC\x9D\x98\\, \r\n A\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261130T233000Z\r\nDTEND:20261201T000000Z\r\nSUMMARY:utc\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:c\r\nDTSTART;VALUE=DATE:20261201\r\nDTEND;VALUE=DATE:20261202\r\nSUMMARY:allday\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:d\r\nDTSTART;TZID=Asia/Seoul:20261103T090000\r\nDURATION:PT30M\r\n"
+        "RRULE:FREQ=WEEKLY;BYDAY=TU\r\nSUMMARY:weekly\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:e\r\nDTSTART;TZID=Asia/Seoul:20261102T120000\r\nRRULE:FREQ=DAILY;COUNT=10\r\n"
+        "SUMMARY:count-ended\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:f\r\nDTSTART;TZID=Asia/Seoul:20261124T150000\r\nRRULE:FREQ=WEEKLY\r\n"
+        "EXDATE;TZID=Asia/Seoul:20261201T150000\r\nSUMMARY:excluded\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:g\r\nDTSTART;TZID=Asia/Seoul:20261101T080000\r\nRRULE:FREQ=MONTHLY;BYDAY=1TU\r\n"
+        "SUMMARY:first-tuesday\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:h\r\nDTSTART;TZID=Asia/Seoul:20261124T200000\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:moved\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:h\r\nRECURRENCE-ID;TZID=Asia/Seoul:20261201T200000\r\n"
+        "DTSTART;TZID=Asia/Seoul:20261202T200000\r\nSUMMARY:moved\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:i\r\nDTSTART:20261202T100000Z\r\nSUMMARY:tomorrow\r\nSTATUS:CONFIRMED\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:j\r\nDTSTART:20261201T020000Z\r\nSTATUS:CANCELLED\r\nSUMMARY:cancel\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n";
+    static ical_day_t p;
+    ical_day_init(&p, day, kst);
+    for (size_t i = 0; i < sizeof(ics) - 1; i += 7) // odd chunking exercises streaming
+        ical_day_feed(&p, ics + i, sizeof(ics) - 1 - i < 7 ? sizeof(ics) - 1 - i : 7);
+    ical_day_finish(&p);
+    CHECK(p.count == 5);
+    if (p.count != 5) { for (int i = 0; i < p.count; i++) printf("  got %s\n", p.events[i].summary); return; }
+    CHECK(p.events[0].all_day && !strcmp(p.events[0].summary, "allday"));
+    CHECK(!strcmp(p.events[1].summary, "first-tuesday") && p.events[1].start == day + 8 * 3600);
+    CHECK(!strcmp(p.events[2].summary, "utc") && p.events[2].start == day + 8 * 3600 + 1800);
+    CHECK(!strcmp(p.events[3].summary, "weekly") && p.events[3].end - p.events[3].start == 1800);
+    CHECK(!strcmp(p.events[4].summary, "\xED\x9A\x8C\xEC\x9D\x98, A") && p.events[4].start == day + 10 * 3600);
+}
+
+static void test_silence_timer(void)
+{
+    silence_timer_t t;
+    silence_timer_init(&t, 1000000.0f, 0.6f);
+    int64_t now = 1000000, q = 0;
+    unsigned seed = 1;
+    for (int i = 0; i < 3750; i++, now += 16000) {   // 60 s room noise at 60 Hz
+        seed = seed * 1103515245u + 12345u;
+        bool spike = (seed >> 16) % 100 < 8;          // 8% scattered loud frames
+        bool event = (i % 625) < 25;                  // 0.4 s noise every 10 s
+        q = silence_timer_step(&t, now, spike || event);
+    }
+    CHECK(q >= 59000000);
+    for (int i = 0; i < 40; i++, now += 16000)       // 0.64 s of sound: not music
+        q = silence_timer_step(&t, now, true);
+    CHECK(q > 0);
+    for (int i = 0; i < 100; i++, now += 16000)      // music (sustained sound)
+        q = silence_timer_step(&t, now, (i % 10) != 0);
+    CHECK(q == 0);
+    for (int i = 0; i < 125; i++, now += 16000)      // silence again for 2 s
+        q = silence_timer_step(&t, now, false);
+    CHECK(q > 1000000 && q <= 2000000);
+}
+
+static void test_lyric_match(void)
+{
+    char n[32];
+    lyric_normalize(n, sizeof(n), "Unspecial (feat. X)!");
+    CHECK(!strcmp(n, "unspecialfeatx"));
+    lyric_normalize(n, 6, "\xED\x83\x9C\xEC\x97\xB0"); /* 태연 cut mid-char */
+    CHECK(!strcmp(n, "\xED\x83\x9C"));
+    CHECK(lyric_name_match("TAEYEON", "\xED\x83\x9C\xEC\x97\xB0 (TAEYEON)"));
+    CHECK(!lyric_name_match("A", "A"));
+    lyric_want_t w = {{"Spring Day", "\xEB\xB4\x84\xEB\x82\xA0", NULL}, {"BTS", NULL, NULL}, 274};
+    /* exact names, synced */
+    CHECK(lyric_candidate_score(&w, "Spring Day", "BTS", 275, true, false) >= 0);
+    /* Hangul title from Spotify spelling, Hangul artist: title + duration */
+    CHECK(lyric_candidate_score(&w, "\xEB\xB4\x84\xEB\x82\xA0", "\xEB\xB0\xA9\xED\x83\x84\xEC\x86\x8C\xEB\x85\x84\xEB\x8B\xA8", 275.5, true, false) >= 0);
+    CHECK(lyric_candidate_score(&w, "\xEB\xB4\x84\xEB\x82\xA0", "x", 280, true, false) < 0);
+    /* title in other script: only artist + 1 s, and only for artist searches */
+    lyric_want_t w2 = {{"Spring Day", NULL, NULL}, {"BTS", NULL, NULL}, 274};
+    CHECK(lyric_candidate_score(&w2, "\xEB\xB4\x84\xEB\x82\xA0", "BTS", 274.6, true, false) < 0);
+    CHECK(lyric_candidate_score(&w2, "\xEB\xB4\x84\xEB\x82\xA0", "BTS", 274.6, true, true) >= 0);
+    CHECK(lyric_candidate_score(&w2, "Other", "BTS", 276, true, true) < 0);
+    /* synced preferred over plain */
+    CHECK(lyric_candidate_score(&w, "Spring Day", "BTS", 274, true, false) <
+          lyric_candidate_score(&w, "Spring Day", "BTS", 274, false, false));
+    /* unknown duration still needs both names */
+    lyric_want_t w3 = {{"Unspecial", NULL, NULL}, {"TAEYEON", NULL, NULL}, 0};
+    CHECK(lyric_candidate_score(&w3, "Unspecial", "\xED\x83\x9C\xEC\x97\xB0 (TAEYEON)", 200, true, false) >= 0);
+    CHECK(lyric_candidate_score(&w3, "Unspecial", "Someone", 200, true, false) < 0);
+}
+
+static spectrum_t g_spec;
+static void spectrum_tone(double hz, double amp, float out[SPECTRUM_BANDS])
+{
+    spectrum_init(&g_spec, 48000);
+    int16_t blk[480];
+    for (int b = 0; b < 10; b++) {
+        for (int i = 0; i < 480; i++)
+            blk[i] = (int16_t)lrint(amp * 32767.0 * sin(2.0 * M_PI * hz * (b * 480 + i) / 48000.0));
+        spectrum_push(&g_spec, blk, 480);
+    }
+    CHECK(spectrum_compute(&g_spec, out) == 1);
+}
+
+static void test_spectrum(void)
+{
+    float out[SPECTRUM_BANDS];
+    spectrum_init(&g_spec, 48000);
+    CHECK(spectrum_compute(&g_spec, out) == 0); // not enough samples yet
+    for (int b = 0; b < SPECTRUM_BANDS; b++) {
+        CHECK(g_spec.lo[b] >= 1 && g_spec.hi[b] < SPECTRUM_FFT_N / 2 && g_spec.lo[b] <= g_spec.hi[b]);
+        if (b) CHECK(g_spec.lo[b] >= g_spec.lo[b - 1]);
+    }
+    spectrum_tone(620, 1.0, out);           // centre of band 8
+    CHECK_NEAR(out[8], 0.0, 0.6);
+    CHECK(out[3] < -40 && out[14] < -40);
+    spectrum_tone(4100, pow(10, -20 / 20.0), out);
+    CHECK_NEAR(out[14], -20.0, 0.6);
+    spectrum_tone(0, 0, out);
+    for (int b = 0; b < SPECTRUM_BANDS; b++) CHECK(out[b] == SPECTRUM_FLOOR_DB);
+
+    peak_fall_cfg_t c = {-60, 0.005f, 40, 0.5f, 120};
+    peak_fall_t p;
+    peak_fall_init(&p, -60);
+    for (int i = 0; i < 10; i++) peak_fall_step(&p, &c, 0, 0.01f);
+    CHECK(p.level > -1 && p.peak > -1);
+    for (int i = 0; i < 40; i++) peak_fall_step(&p, &c, -60, 0.01f); // 0.4 s: still held
+    CHECK(p.peak > -1);
+    CHECK(p.level < -10);                                            // bar released
+    for (int i = 0; i < 20; i++) peak_fall_step(&p, &c, -60, 0.01f); // hold over, 0.1 s falling
+    float after1 = p.peak;
+    for (int i = 0; i < 10; i++) peak_fall_step(&p, &c, -60, 0.01f);
+    float after2 = p.peak;
+    for (int i = 0; i < 10; i++) peak_fall_step(&p, &c, -60, 0.01f);
+    CHECK(after1 < -0.1f);
+    CHECK((after1 - after2) < (after2 - p.peak)); // accelerating fall
+    for (int i = 0; i < 300; i++) peak_fall_step(&p, &c, -60, 0.01f);
+    CHECK(p.peak == p.level && p.level == -60);
+    float old = p.peak;
+    peak_fall_step(&p, &c, NAN, 0.01f); CHECK(p.peak == old);
+    peak_fall_step(&p, &c, 0, -1);     CHECK(p.peak == old);
+}
+
 int main(void)
 {
     test_level_meter();
     test_audio_ring();
     test_vu_motion();
     test_digital_motion();
+    test_spectrum();
     test_lrc_wav();
     test_recognition_policy();
     test_display_scan();
+    test_ical_day();
+    test_silence_timer();
+    test_lyric_match();
     if (g_failures) {
         printf("%d check(s) failed\n", g_failures);
         return EXIT_FAILURE;

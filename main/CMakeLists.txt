@@ -1,6 +1,6 @@
 idf_component_register(SRCS "main.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES app_settings music_service net ui board audio_in level_meter esp_hw_support esp_system esp_timer spi_flash
+                       PRIV_REQUIRES app_settings calendar music_service net ui board audio_in level_meter esp_hw_support esp_system esp_timer spi_flash
                                      esp_lvgl_port)
 
 # LVGL's LV_ATTRIBUTE_FAST_MEM (IRAM) is applied to both declaration and definition with different

@@ -27,6 +27,7 @@ static const char *TAG = "audio_in";
 static esp_codec_dev_handle_t s_mic;
 static audio_ring_t s_ring;
 static SemaphoreHandle_t s_ring_mutex;
+static spectrum_t *s_spectrum;   // ~40 KB working set in PSRAM
 static portMUX_TYPE s_status_lock = portMUX_INITIALIZER_UNLOCKED;
 static audio_in_status_t s_status = {
     .level = {LEVEL_FLOOR_DBFS, LEVEL_FLOOR_DBFS},
@@ -114,6 +115,7 @@ static void audio_task(void *arg)
     level_meter_t meter, meter_other;
     level_meter_init(&meter, SAMPLE_RATE);
     level_meter_init(&meter_other, SAMPLE_RATE);
+    unsigned spectrum_tick = 0;
 
     for (;;) {
         int ret = esp_codec_dev_read(s_mic, s_stereo, sizeof(s_stereo));
@@ -137,7 +139,19 @@ static void audio_task(void *arg)
             xSemaphoreGive(s_ring_mutex);
         }
 
+        float bands[SPECTRUM_BANDS];
+        bool have_spectrum = false;
+        if (s_spectrum) {
+            spectrum_push(s_spectrum, s_block, BLOCK_SAMPLES);
+            // Every second 10 ms block: ~50 spectra/s is plenty for the LED bars.
+            have_spectrum = (++spectrum_tick & 1) && spectrum_compute(s_spectrum, bands);
+        }
+
         taskENTER_CRITICAL(&s_status_lock);
+        if (have_spectrum) {
+            memcpy(s_status.spectrum_db, bands, sizeof(bands));
+            s_status.spectrum_seq++;
+        }
         s_status.level = lvl;
         s_status.other = lvl_other;
         s_status.block_count++;
@@ -156,6 +170,16 @@ esp_err_t audio_in_start(i2c_master_bus_handle_t i2c_bus)
     audio_ring_init(&s_ring, storage, ring_samples);
     s_ring_mutex = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_ring_mutex, ESP_ERR_NO_MEM, TAG, "mutex");
+
+    s_spectrum = heap_caps_malloc(sizeof(spectrum_t), MALLOC_CAP_SPIRAM);
+    if (s_spectrum) {
+        spectrum_init(s_spectrum, SAMPLE_RATE);
+    } else {
+        ESP_LOGW(TAG, "spectrum alloc failed; LED spectrum stays at floor");
+    }
+    for (int b = 0; b < SPECTRUM_BANDS; b++) {
+        s_status.spectrum_db[b] = SPECTRUM_FLOOR_DB;
+    }
 
     ESP_RETURN_ON_ERROR(codec_init(i2c_bus), TAG, "codec");
 

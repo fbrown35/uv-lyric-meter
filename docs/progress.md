@@ -388,3 +388,187 @@
 - 사용자 요청으로 연결된 GitHub 앱의 fbrown35/uv-lyric-meter(빈 공개 저장소) 확인. 로컬main/origin 초기화.
 - 최신 표시 설정/프리텐다드/LP와 표지 복귀를 README·사용법에 반영. 비어 있는 .secrets.example.json 제공.
 - 실제 자격 증명 값/인증 키 패턴 검사0건. secrets/build/managed_components/flash backup/test 실행파일 제외. SDK defaults와 dependency lock, OFL 및 외부 컴포넌트 라이선스 포함. 호스트 테스트 통과.
+
+## 2026-11-26 — 간헐적 파란 화면/자동 재부팅 안정성 수정
+
+- 사용자: 파란 화면 뒤 자동 재부팅/Wi-Fi 재연결. 수정 전45초 수집에서 reboot/panic 자체는 미재현. JPEG decoder rxlink ESP_ERR_NO_MEM 반복은 실제 관찰. 단순 Wi-Fi 설정 문제로 판단하지 않음.
+- JPEG 디코더 엔진/내부 DMA descriptor를 UI/네트워크 전 초기 확보해 워커가 재사용. 작은 default malloc도 PSRAM 우선(alwaysinternal0), 내부 DMA reserve64KB. 큰 그림/PCM/폰트는 기존처럼PSRAM.
+- LCD_DSI_ISR_CACHE_SAFE/DW_GDMA_ISR_IRAM_SAFE 활성화. LVGL9 포트는 내부 RAM context와 semaphore만 ISR에서 접근하며 task flush-wait에서 완료 처리. PSRAM LVGL객체에 ISR 직접 접근 제거. callback 등록 오류 처리 추가.
+- ELF 검사: DSI safe callback, DMA rearm 관련함수, xQueueGiveFromISR 모두0x4ff... IRAM에 배치 확인. 호스트 테스트/IDF6.0.2 빌드 통과.
+- BOOT reset_reason,30초 HEALTH heap/DMA통계, DIAG reset_reason/메모리 추가. FLASH_TEST는 별도diag namespace에서12회1KB NVS쓰기/commit 후키삭제, 사용자설정/비밀값은 변경하지 않음. 실제캐시중단회귀시험용.
+- 이전80MHz/1500Mbps/V4·10·30/offset0/RGB888 패널 보정은 유지. 재부팅 직접원인은 아직stacktrace로확정하지 않았으며 업로드 후스트레스/연속동작 검증 예정.
+- 업로드/해시 검증 완료. 별도diag namespace NVS1024byte×12회×3세트(총36회) 모두ESP_OK. 사용자 현재 화면정상 확인.
+- 130초연속 로그: 가사/아트2곡, HTTP200, JPEG400×400 성공. 의도적USB reset 이외 재부팅/패닉/underrun/메모리할당실패없음. 내부 free169855B, DMAfree130775B/최대63488B, 내부최소169219B로안정. UI 업데이트 약40~50Hz, 정지화면 render감소는 invalidation없는 정상상태.
+- IRQ함수와 DMA재시작함수 ELF IRAM 배치확인, UART공개설정지연6400/감도-27 유지확인예정. 진단 age의 worker timestamp 동시갱신 unsigned underflow도 시각샘플순서로수정. 장시간 간헐재부팅원인은 기존panic미확보이므로 완전확정으로표현하지 않음.
+- 진단 timestamp 수정 포함 최종 앱 업로드/해시 검증 완료. git diff --check 통과. 기존 설정과 연결 상태 재조회 완료(최종 로그는 채팅work에보관).
+
+## 2026-12-01 — 리셋 원인 확보 장치 + 10분 무음 잠자기/캘린더 화면 (업로드 전)
+
+- 리셋 원인: 기존 펌웨어는 코어덤프 꺼짐(ESP_COREDUMP_ENABLE_TO_NONE)이라 시리얼 미연결 상태의 리셋 원인이 남지 않았음. 현장 DIAG(업타임18초)는 reset_reason=1(전원 켜짐, 사용자가 USB 재연결)이라 직전 파란 화면 리셋 원인은 **미확보**. 추측으로 확정하지 않음.
+- 추가: partitions.csv에 coredump 0xF10000/256K(기존 storage 뒤 빈 영역, 다른 파티션 오프셋 불변), sdkconfig ESP_COREDUMP_ENABLE_TO_FLASH(ELF). app_settings/boot_report.c: diag namespace "boots"에 최근8회 reset reason/부팅 횟수 기록, 부팅·CONTROL DIAG에서 BOOT_HISTORY와 저장된 CRASH(task/pc/mcause/mtval/ra/panic reason) 출력. service_control.py가 두 줄을 함께 표시.
+- 연결 관찰(20:01~20:06): Mac 로그상 USB 장치 분리 사유는 모두 "hardware connection lost", 이후 cableChange on/off 반복하며 미열거. 사용자 확인으로 보드 화면은 계속 정상이었음 → 펌웨어 리셋이 아니라 케이블/커넥터 접촉 문제로 판단. Chrome/zoom/ego lite가 USB 장치 열기를 시도하는 로그도 있음(실패, 영향 미확인).
+- 잠자기 화면: RMS<-55dBFS가 CONFIG_MUSIC_DISPLAY_SLEEP_AFTER_S(기본600초) 이어지면 시계(120px Pretendard, 지연 생성)/날짜/오늘 일정 화면, 백라이트 최대30%. 소리 복귀 시 즉시 원래 화면·밝기 복귀, 터치 시 10분간 깨움(깨우는 터치는 버튼 실행 안 함). 잠자기 중 미터/가사/아트 갱신 생략.
+- 캘린더: 사용자 선택으로 비공개 iCal URL 방식. NVS music/ical_url에 별도 저장(config_v1 구조체 불변), USB `CALENDAR {...}` 명령과 tools/provision_calendar.py(.secrets.json의 google_ical_url, --clear 지원). URL은 로그/코드/sdkconfig에 남기지 않음. provision.py는 이제 세 자격 증명 키만 전송.
+- components/calendar: ical_day.c 순수 C 스트리밍 파서(512B 줄 버퍼, 오늘 겹치는 일정 최대16개, folding/escape/UTF-8 잘림 처리, TZID·floating=기기 로컬, Z=UTC, DATE=종일, DURATION, STATUS:CANCELLED, RRULE DAILY/WEEKLY(BYDAY)/MONTHLY(BYMONTHDAY, nBYDAY)/YEARLY + INTERVAL/UNTIL/COUNT, EXDATE, RECURRENCE-ID 변경 회차). 그 외 RRULE(BYSETPOS 등)과 TZID별 시간대 변환/DST는 미지원. calendar_service.c는 잠자기 진입 시와 15분마다만 TLS 요청(인식 중 내부RAM 경합 회피), 실패 시 30초 후1회 재시도, 이전 목록 유지. TZ는 CONFIG_MUSIC_DISPLAY_TIMEZONE(기본 KST-9).
+- 검증: 호스트 테스트(+ical 케이스 11종, 7바이트 분할 스트리밍) 및 ASan/UBSan 통과. IDF6.0.2 빌드 통과, 앱 0x45bd60/0x600000(27% 여유), 신규 경고 없음.
+- 미완: 보드 업로드/실기 로그 미실시(USB 연결 불안정). .secrets.json에 google_ical_url이 아직 비어 있음. 다음: 안정된 케이블로 업로드(파티션 테이블 포함 전체 flash) → provision_calendar.py → 11분 무음 시험과 사진 확인 → 장시간 연결 상태로 BOOT_HISTORY/CRASH 수집.
+- 업로드(2026-12-01 저녁): 첫 idf.py flash는 앱 43%에서 USB "hardware connection lost"로 중단(부트로더/파티션 표는 검증 완료). 케이블 교체 후 앱을 256KB×18조각 재시도 방식으로 기록, 이후 bootloader/partition/app 전체 verify-flash digest 일치.
+- 실기 부팅 30초: coredump 파티션 인식(Init core dump to flash, 0xf10000 256KB), BOOT_HISTORY boots=1 recent=11(의도적 USB reset), CRASH none stored. render 약41~46fps, panic/underrun/NO_MEM 0건. NVS 설정 유지(delay 6400, automatic=1; vu_ref는 기존 NVS값 -30 그대로, 변경하지 않음).
+- 남은 일: google_ical_url 입력 후 provision_calendar.py, 11분 무음 잠자기 화면 실기/사진 확인, 다음 파란 화면 리셋 뒤 DIAG로 CRASH/BOOT_HISTORY 수집.
+- 무음 판정 보정: 실기 1차(13분) 중앙값 -65dBFS였지만 짧은 생활 소음(200ms 샘플 85개가 -55 이상)이 10분 타이머를 계속 리셋, 최장 무음247초로 미진입. 2차(“2초 연속 소리” 규칙)도 UI 16ms 샘플의 산발 스파이크가 이어져 미진입. 최종: level_meter/silence_timer.c(순수 C, 호스트/ASan/UBSan 테스트) — loud 표본의 1초 EMA가 0.6 이상일 때만 음악으로 판단. LP 10초 판정은 기존 그대로. render 로그에 silent 초 표시.
+- 실기 3차: silent 카운터가 끊김 없이 증가, 부팅 603.9초에 SLEEP enter. 사용자 사진: 어두운 화면, 21:52 큰 시계, “12월 1일 화요일”, “오늘 일정 / 캘린더가 설정되지 않았어요” 정상. 음악 재생 시 688.2초 SLEEP exit(직전 mic 약 -51dBFS), silent 0s. 전 구간 panic/NO_MEM 없음, CRASH none stored. 로그 수신용 포트 열기는 USB reset(reason 11)을 일으키므로 시험 중 재접속 주의.
+- 남은 일: google_ical_url 입력 → provision_calendar.py → 일정 표시 실기 확인. 다음 파란 화면 리셋 뒤 DIAG로 CRASH/BOOT_HISTORY 수집.
+
+## 2026-12-01 — 파란 화면 리셋 원인 확보 및 수정
+
+- 사용자 신고 직후 DIAG(리셋 없음): reset_reason=4(PANIC), BOOT_HISTORY recent=4,11…, CRASH task=taskLVGL, reason "assert failed: tlsf_free tlsf.c:630 block already marked as free"(힙 이중 해제).
+- 코어덤프(0xf10000) 읽어 ELF 스택 스캔+addr2line(espcoredump/gdb17은 이 코어에서 내부 오류): frame → update_text(music_ui.c:633) → lv_label set_text → lv_text_get_next_line → ttf_get_glyph_pair_kerning_width → lv_cache_acquire_or_create(kerning cache) → cache_evict_one → tiny_ttf_kerning_cache_free_cb → tlsf_free assert.
+- 원인(LVGL 9.4.0 managed component): tiny_ttf_kerning_cache_compare_cb가 glyph index 차이를 int8_t(lv_cache_compare_res_t)로 반환. 한글 glyph index(수천 단위) 차이가 잘려 부호/0이 틀어짐 → LRU 레드블랙트리 불변식 깨짐 → 제거/축출 시 같은 노드 이중 해제. 같은 함수는 kerning entry를 glyph_cache로 release하는 실수도 있음. glyph/draw-data 비교 함수는 정상(>/< 비교).
+- 수정: CONFIG_LV_TINY_TTF_CACHE_KERNING_CNT=0(sdkconfig.idf6, sdkconfig.defaults에 이유 주석). LVGL 자체의 "No cache" 경로로 kerning 직접 계산, 깨진 트리/잘못된 release 경로를 타지 않음. managed_components 패치 없음. 실기 렌더 약40~46fps로 이전과 동일.
+- CONTROL CRASH_CLEAR(esp_core_dump_image_erase) 추가, 수집한 코어는 build-idf6/crash/core-2026-12-01-tlsf.bin(빌드 폴더, Git 제외). 수정 앱 업로드/해시 검증, CRASH_CLEAR ESP_OK 후 CRASH none stored 확인. 장시간 재발 여부는 soak 진행 중.
+- 수정 후 15분 soak(한국어 곡 6곡 인식): 시작 USB reset 1회 외 재부팅/패닉/tlsf 0건, render 중앙값45fps. 장시간(수 시간) 재발 여부는 계속 관찰.
+
+## 2026-12-01 — 한국어 곡이 영어 제목으로 인식될 때 가사 누락 개선
+
+- 원인: LRCLIB get 404 후 search 결과를 AudD 제목·가수와 대소문자만 무시한 **정확 일치**로만 채택. "Unspecial / 태연 (TAEYEON)"처럼 표기가 다르거나 한글 제목이면 버림. soak 중 6곡 중 3곡은 q="가수 제목" 검색 결과 자체가 0건.
+- lyrics/lyric_match.c(순수 C, 호스트/ASan/UBSan 테스트): 정규화(영문 소문자·숫자·비ASCII만 유지, UTF-8 경계 보존) 후 포함 관계로 이름 비교. 채택 규칙: 제목+가수 일치 ±3초(길이 모르면 길이 무시), 제목만 일치 ±2초, 가수만 일치 ±1초(가수 검색에서만). 시간 가사 우선.
+- music_service: AudD apple_music(name/artistName)와 spotify(name/artists[0].name) 표기를 함께 기록(Recognized 로그). 검색 순서: get → q=가수+제목 → 대체 표기 1회 → track_name=제목 → (길이 아는 경우) q=가수(대체 표기 우선). 시간 가사 찾으면 중단, 최대 4회 검색. 실기 결과 확인 진행 중.
+- 실기(22:20~22:28, 한국어 곡 3곡): Redoor "Forever Has Always Been" get 200, AKMU "Joy, Sorrow, A Beautiful Heart" get 200, OVAN "Flower" get 404 → q=가수+제목 검색 191KB에서 "Flower / 오반(OVAN)" 등 후보 채택, 3곡 모두 시간 가사. 재부팅/패닉 0건. 이 3곡은 AudD/Apple/Spotify 표기가 모두 영어로 동일했으므로, 실제 한글 제목만 있는 LRCLIB 항목에 대한 title-only/가수+길이 경로는 아직 실기에서 발동하지 않음(호스트 테스트만).
+
+## 2026-12-01 — 캘린더 URL 등록
+
+- 사용자가 .secrets.json에 google_ical_url 입력(형식만 검사: https/calendar.google.com/.ics/공백 없음, 값 미출력, 권한 0600 유지). tools/provision_calendar.py로 NVS 저장 CALENDAR_OK.
+- CONTROL CALENDAR_REFRESH 추가(calendar_service_refresh; 로그는 상태와 개수만, URL/일정 제목 미출력). service_control.py가 CALENDAR fetch 줄까지 대기.
+- 실기: CALENDAR fetch err=ESP_OK http=200(chunked) today=0. Mac에서 같은 피드를 같은 ical_day.c로 개수만 검증: 16 VEVENT, RRULE 0, 마지막 일정 2026-11-04, 12/1~12/3 일정 0건(실제와 일치). 11/1~11/4는 원본 DTSTART 각1건 = 파서 각1건. 따라서 오늘 화면의 “오늘 남은 일정이 없어요”는 정상. 실제 일정 행 표시 화면은 오늘 일정이 생기면 사진 확인 필요.
+
+## 2026-12-14 — Shazam(RapidAPI apidojo) 무료 인식 추가, AudD는 대체용 (업로드 전)
+
+- 순서: RapidAPI 키가 NVS에 있으면 Shazam `POST https://shazam.p.rapidapi.com/songs/v2/detect?timezone=Asia%2FSeoul&locale=ko-KR`
+  (헤더 X-RapidAPI-Key/X-RapidAPI-Host/Content-Type: text/plain, 본문 = 44.1kHz 모노 s16le 원시 PCM 5초(441000B)의 base64).
+  HTTP 429/403/401 또는 월 한도(로컬 480회) 도달 시 Shazam을 1시간 쉬고, **AudD 토큰이 있을 때만** 같은 녹음으로 AudD 호출. 없으면 한국어 상태 문구.
+  일치 없음/5xx/연결 실패는 AudD로 넘기지 않음(유료 요청 절약). TLS 인증서 번들 검증 유지.
+- 응답 매핑: track.title→제목, subtitle→가수, sections[].metadata[] 중 Album/앨범→앨범, Released/발매일→발매, images.coverart(주)/coverarthq(대체)→표지,
+  matches[0].offset(초)→AudD timecode와 같은 위치(업로드한 5초 구간의 시작 시각 기준). matches 비어 있음=곡 없음. Shazam은 곡 길이/Apple·Spotify 대체 표기가 없음.
+- 새 파일: components/recognizer/pcm_resample.c(147/160 다상 windowed-sinc, 512샘플마다 yield), shazam_parse.c(cJSON 방어적 추출),
+  components/music_service/Kconfig(Shazam 간격/재시도/월 한도/정지 시간), test_recognizer_extra/(별도 Makefile, ASan/UBSan).
+- 변경: music_service.c(request를 shazam_request/audd_request/apply_match로 분리, LRCLIB get에서 빈 album_name 생략, DIAG에 SERVICE_RECOG 줄),
+  app_settings(NVS music/rapidapi_key 별도 저장 — config_v1 구조 불변, PROVISION에 선택 필드 rapidapi_key, quota 네임스페이스 월별 카운터),
+  tools/provision.py(rapidapi_key 지원, audd_token 빈 값 허용), tools/service_control.py, .secrets.example.json, .gitignore.
+- 요청 절약(키가 있을 때만): 주기 재확인 = max(사용자 interval_s, 600초). 가사 종료 후 다음 곡 재시도 8/15초 → 30초, 최대 4회 뒤 주기 재확인으로 넘어감.
+  무음 중 요청 생략은 기존대로. 수동 버튼과 가사 종료 즉시 인식은 그대로. AudD만 쓰는 경우 동작은 기존과 같음.
+- 확인: `make -C test_recognizer_extra` 653 checks 통과(1kHz 최대오차 4.8LSB, 23kHz 앨리어싱 -46.6dB, 잘린 JSON 전 구간 ASan 무사).
+  `idf.py -B build-shazam -D SDKCONFIG=sdkconfig.shazam build` 성공, 수정 파일 경고 0, 앱 0x4610d0(27% 여유).
+- 미확인: 실제 키가 없어 Shazam 실호출/응답 형식(특히 ko-KR 로케일의 metadata 제목 문구), offset 기준점과 가사 싱크(+6400ms는 AudD 기준으로 맞춘 값),
+  429/403 실제 반환 여부, 보드 업로드/실기 모두 미검증. 설정 화면(ui)은 아직 AudD 토큰만 편집하며 RapidAPI 키는 provision.py로만 넣을 수 있음.
+
+## 2026-12-14 — 사진 스타일 미터·LED 스펙트럼·카세트 (업로드 전)
+
+사용자 요청: 참고 사진(상용 스트리머의 VU/스펙트럼 화면)과 거의 같은 모습, 피크 낙하 애니메이션, 카세트 애니메이션.
+저장소는 사용자가 비공개로 전환 예정. 로고·상표 글자는 넣지 않음.
+
+**바뀐 파일**
+- `level_meter/spectrum.c`(순수 C): 2048점 FFT(Hann, 48kHz), 20개 로그 대역(50Hz~20kHz, 사진의 눈금과 같은 값),
+  풀스케일 사인 = 0dB 기준. `peak_fall_t`: 빠른 상승, 선형 하강, 피크 캡 홀드 후 **중력 가속 낙하**.
+- `audio_in`: 10ms 블록 2개마다(약 50Hz) 스펙트럼 계산, `audio_in_status_t.spectrum_db[20]`. 작업 버퍼 약 40KB는 PSRAM.
+- `ui/spectrum_meter.c`: 디지털 스타일을 L/R 막대 2줄에서 LED 스펙트럼으로 교체. 테마 4종(모노, 레인보우,
+  그리드+좌우 세로 L/R 캡슐, 퍼플+청록 피크). 정적 배경과 '모두 켜진' 비트맵을 캐시하고 막대마다 잘라 보여 줘서 바뀐 줄만 다시 그림.
+  아래 L/R 가로 막대(마이크가 하나라 같은 값).
+- `ui/analog_meter.c`: 스킨 11종(앰버, 블랙 아크, 크림 패널, 블루 돔, 시안, 라운드, 그린 니들, 피치, 라이트, 그린 아크(모노 1개), 오렌지).
+  방사형 그라데이션을 위해 `CONFIG_LV_USE_DRAW_SW_COMPLEX_GRADIENTS=y`(정적 캔버스에서만 사용).
+- `ui/cassette.c`: 카세트 스타일(블랙/클리어). 테이프 팩 반지름이 곡 진행률(position/duration)에 따라 왼쪽→오른쪽으로 이동,
+  릴 회전 속도 = 테이프 속도/팩 반지름, 소리가 있을 때만 회전. 길이를 모르면 4분에 걸쳐 천천히 이동. 라벨에 제목·가수.
+- `ui/music_ui.c`: 스타일 3종(아날로그/디지털/카세트) 순환(버튼, 두 번 탭), 테마는 버튼·세로 밀기로 순환.
+  `digital_meter.c` 삭제.
+- `app_settings valid()`: style<3, digital_theme<4, analog_theme = 아날로그 스킨(bit0-7, <11) | 카세트 스킨(bit8-15, <2).
+  `config_v1` 블롭 크기·구조는 그대로(Wi-Fi/토큰 설정 유지).
+- Shazam(RapidAPI) 인식: 별도 섹션 참고.
+
+**확인한 내용**
+- 호스트 테스트 통과: 620Hz/4.1kHz 사인이 해당 대역에서 0/−20dB ±0.6dB, 먼 대역 −40dB 미만, 무음은 바닥값,
+  피크 캡 홀드 0.45초 뒤 낙하 거리가 구간마다 늘어남(가속), NaN/음수 dt 무시.
+- IDF 6.0.2 빌드 통과, 새 경고 없음, 앱 0x463080(27% 여유).
+
+**남은 문제**
+- 보드 미연결로 업로드/실기 미확인. 화면 사진으로 스킨별 모양, 스펙트럼 높이 보정(현재 대역 창 vu_ref−42 ~ vu_ref+3dB), fps 확인 필요.
+- 이전 NVS의 analog_theme 0~4는 새 스킨 0~4로 그대로 읽힘(이름은 바뀜). digital_theme 0~2도 그대로 유효.
+
+## 2026-12-14 — 실기 피드백 반영 (업로드 완료)
+
+- 사진 피드백: 피치 스킨의 큰 "dB"가 피벗 덮개와 겹침, "+3" 잘림 → 덮개 스킨은 큰 dB 생략, 눈금+글자가 폭 안에 들어오도록 반지름 자동 축소.
+- 블루 돔이 알약 모양 → 위쪽 반원 + 평평한 아래(잘라낸 하반부, 어두운 받침과 파란 가장자리 빛), 양끝 −/+, 아래 가운데 흰 dB.
+- 피치/라이트를 참고 사진처럼 **일자 눈금 막대**로 교체: 굵은 검은 막대, 오른쪽 과부하(빨강/흰색), 바늘 방향으로 기운 눈금,
+  막대 아래 흰 dB, 아래 줄무늬, 하단 **검은 반원 + 실버 허브**(CAP_BLACK). 바늘은 막대 위 60px까지 길게.
+- 입체감: 모든 스킨에 바늘 그림자(오른쪽 아래 4/6px, 반투명), 눈금 호/막대/틱 그림자, 테두리 위·왼쪽 하이라이트, 유리 안쪽 상단 그림자.
+- 카세트 재작성: 숯색 본체+몰딩 선, 나사 5개, 라벨(위 "PCM 48kHz", 아래 "제목 · 가수", 오른쪽 절반 앨범 대표색 그라데이션),
+  흰 림+바큇살 6개+가운데 구멍 릴, 눈금 있는 창, 사다리꼴 하단(구멍 4개), 아래 모서리 동심원, 양옆 호박색 L/R LED 열.
+- **크래시 수정**: 새 그림 코드에서 taskLVGL 스택 오버플로(Stack protection fault, lv_obj_get_style_prop) → LVGL 태스크 스택 8KB→20KB.
+- **성능 수정**: 막대/캡/LED를 각각 객체로 두면 한 프레임에 무효 영역이 32개를 넘어 LVGL이 화면 전체를 다시 그림(스펙트럼 약 9fps).
+  스펙트럼·카세트 LED를 하나의 그리기 객체로 바꾸고 막대마다 한 영역만 무효화 → 스펙트럼 25~45fps, 카세트 17~30fps(조용한 방).
+- tools: `serial_link.py`가 /dev/cu.usbmodem* 자동 선택(UV_PORT로 지정 가능), `set_option.py`에 style 0~2/테마 옵션,
+  `theme_sweep.py`로 전체 스킨 순회(오류·fps). 17종×화면2종 오류 0.
+- 남은 일: 스킨별 사진 확인, 카세트 회전 시 fps(17) 개선 여지, WiiM 연동(아래 조사).
+
+## 2026-12-14 — WiiM Ultra 연동 (업로드·실기 확인)
+
+- mDNS(_linkplay._tcp)로 WiiM Ultra 발견: `WiiM-Ultra.local` = 10.0.1.5(DHCP 예약 권장). HTTP 80 닫힘, HTTPS 443만 열림.
+  최신 펌웨어는 **LinkPlay 공용 클라이언트 인증서(mTLS)**가 없으면 빈 응답. python-linkplay 공개 인증서로 getPlayerStatus/getMetaInfo 응답 확인.
+- `recognizer/wiim_parse.c`(순수 C, 호스트/ASan 테스트): getPlayerStatus(상태, curpos/totlen ms, Title/Artist/Album 16진수 UTF-8),
+  getMetaInfo(제목·가수·앨범·albumArtURI·샘플레이트), "unknow/un_known/Unknown" → 빈 값, 키 뒤 공백 허용, UTF-8 경계 자르기.
+- `music_service.c`: 1초마다 getPlayerStatus. 재생/일시정지 + 곡 정보가 있으면 WiiM이 곡을 공급(마이크 인식 중지).
+  곡이 바뀌면 getMetaInfo → apply_match(exact): LRCLIB 가사(정확한 곡 길이), 표지는 WiiM 주소(https) 또는 iTunes 검색 API(무료).
+  같은 곡이면 400ms 이상 어긋나거나 일시정지일 때 위치 재동기화. 위치는 왕복 시간의 절반으로 보정.
+  WiiM 곡은 lyric_delay_ms(+6400, 마이크 인식용) 대신 `MUSIC_SERVICE_WIIM_DELAY_MS`(기본 0) 적용.
+  정지·곡 정보 없음(라인 입력 등)·연결 실패 시 마이크 인식(Shazam/AudD)으로 자동 복귀, 실패 시 2→10초 백오프.
+- 서버 인증서 고정(검증 유지, CN 검사만 생략: 인증서 CN이 www.linkplay.com). 만료 2028-11-11 — 펌웨어 갱신으로 바뀌면 `certs/wiim_server.pem` 교체 필요.
+- 설정: NVS music/wiim_host, USB `WIIM {"host":"…"}`, `python tools/set_wiim.py 10.0.1.5`(`--clear`로 해제).
+- 실기: Spotify 재생 "10/10 – MRCH" → `SERVICE_TRACK … lyrics=1 art=1 status=WiiM · 시간 가사`, render 31~35fps.
+- 남은 일: 화면에서 가사 싱크 육안 확인(필요 시 WIIM_DELAY_MS 조정), 곡 넘김/일시정지/탐색 동작 확인, WiiM IP 바뀜 대비(DHCP 예약 또는 mDNS 해석).
+- 실기 싱크: 사용자 "가사가 3초 빠름". WiiM curpos는 0.1초 단위로 정확(맥에서 16회 측정, 실제 시간과 ±0.1초)하므로
+  출력 지연 또는 LRCLIB 가사 버전 차이로 판단. WiiM 지연을 NVS music/wiim_delay(기본 Kconfig 0)로 옮겨 **+3000ms 저장**.
+  설정 화면 '가사 지연' ±0.1초 버튼은 WiiM 재생 중이면 WiiM 지연을 조정("가사 지연(WiiM)"), 아니면 기존 마이크용 지연(+6400) 조정.
+  `python tools/set_wiim.py --delay-ms 3000`으로도 설정. 곡마다 가사 버전이 달라 차이가 날 수 있음.
+- 2차 싱크 신고 "10초 빠름" 조사: 보드 위치와 WiiM curpos 동시 비교 → 0.3초 이내 일치(203.97 s vs 203.7 s). 원인은 해당 곡
+  ("잘 지내자, 우리")이 LRCLIB에 **일반(시간 없는) 가사**만 있어 인식 시점부터 5초/줄로 넘어간 것.
+  수정: get이 일반 가사만 주면 search로 시간 가사 항목을 한 번 더 찾음. 그래도 일반 가사면 WiiM의 정확한 위치/길이로
+  곡 전체에 비례해 줄을 넘김. WiiM 곡에는 이전 AudD 대체 표기를 쓰지 않도록 초기화. CONTROL DIAG에 SERVICE_POS(raw 위치, exact, wiim_delay, 줄 수) 추가.
+  실기: "The Ultimate Sin – Ozzy Osbourne" 시간 가사 수신(33줄), 위치 85.0 s.
+- 3차 싱크 신고: "The Ultimate Sin"은 +3000ms에서 "가사가 3초 늦음" → 이 곡은 지연 0이 맞음. 앞 곡 "10/10"은 0에서 3초 빠름.
+  즉 WiiM 위치는 정확하고 **곡마다 LRCLIB 가사 시간이 ±3초 정도 다름**(출력 지연 아님). WiiM 지연을 0으로 되돌림.
+  곡별 차이를 줄이려면 곡 단위 보정(설정 버튼이 현재 곡에만 적용, 최근 20곡 캐시에 기억)을 검토.
+
+## 2026-12-14 — 정보 없는 음악이면 자동 '미터' 화면
+
+- 요청: 마이크로 음악이 들리는데 곡 정보·앨범 아트·가사가 모두 없으면 자동으로 미터만 표시.
+- `music_ui.c`: `shown_screen()`가 화면 배치를 결정. 무음 타이머(지속 소리 EMA)가 음악으로 판단하고 정보가 없는 상태가 3초 지속되면
+  `auto_meter` → 미터 화면, 제목 "미터 (자동)". 저장된 cfg.screen은 바꾸지 않음. 곡 정보/아트/가사가 생기거나 음악이 멈추면 즉시 원래 화면.
+  자동 미터 중 사용자가 화면을 바꾸면 다음 곡(track_id 변경) 또는 무음까지 자동 전환 중지. 설정 화면·잠자기 중에는 동작 안 함.
+- 실기: WiiM 주소를 잠시 지우고 재시작 → 음악 시작 3초 뒤 "Auto meter on"(저장 화면=가사 집중 유지),
+  WiiM 주소 복원 → 곡 수신 즉시 "Auto meter off", 원래 화면 복귀. WiiM 주소 10.0.1.5·지연 0 복원 확인.
+
+## 2026-12-14 — 가사 집중: 현재 줄을 들어가는 가장 큰 글씨로
+
+- `ui_font.c`: 64/80/96/120px Pretendard를 처음 필요할 때 생성(LVGL 태스크 전용, 이후 캐시). 잠자기 시계 120px도 같은 경로.
+- `music_ui.c` 가사 집중: 현재 줄 칸 1200×360(y 150~510). 줄이 바뀔 때마다 120→96→80→64→48→32 순으로
+  `lv_text_get_size`(줄바꿈 포함)를 재서 칸에 들어가는 가장 큰 크기 선택, 세로 가운데 정렬. 이전/다음 줄은 32px로 칸 위·아래,
+  앨범 아트 130px·제목은 아래(y 590/640)로 이동. 줄 전환 슬라이드 애니메이션 유지.
+- 실기: 업로드 후 가사 집중 화면에서 WiiM 시간 가사 표시 중 오류·패닉 없음(정지 화면이라 render fps는 낮은 것이 정상).
+
+## 다음 업데이트 예정 — 가사 큰 글씨 볼드체 (사용자 요청, 2026-12-14 보류)
+
+- 계획: Pretendard-Bold.ttf(약 2.7MB, OFL, orioncactus/pretendard v1.3.9 `dist/public/static/alternative/`)를
+  앱(남은 약 1.6MB)에 넣지 않고, 비어 있는 storage(9MB, 코드에서 미사용)를 `fonts` 4MB(0x610000, data 서브타입 0x40) + `storage` 5MB로 나눠 원본 TTF를 기록.
+  런타임에 esp_partition_find("fonts") + esp_partition_mmap → lv_tiny_ttf_create_data로 64~120px(가사 집중 현재 줄)만 볼드 사용.
+  nvs/phy/factory/coredump 오프셋은 그대로라 설정·자격 증명 유지. 파티션 표+폰트 영역 기록은 전체 flash 필요.
+- 필요한 승인: 폰트 다운로드, 파티션 표 변경(둘 다 사용자 확인 후). tools/build_font.py에 Bold 설치/검증 추가.
+
+## 2026-12-14 — 디지털(스펙트럼) 미터가 움직이지 않던 문제 수정
+
+- 증상(사용자): 디지털 미터가 움직이지 않음. 로그상 스펙트럼 값(약 50Hz 갱신)과 계산된 켜진 칸 수는 정상.
+- 진단 도구 추가: `CONTROL SCREENSHOT` → UI가 다음 프레임에 lv_snapshot(1/4 크기 320×200 RGB565)을 시리얼로 출력,
+  `python tools/screenshot.py out.png`로 PNG 저장. CONFIG_LV_USE_SNAPSHOT=y.
+- 캡처 결과: 모든 막대·L/R 막대가 꼭대기까지 켜진 채 고정. 원인: 성능 개선 때 쓴 `lv_draw_image(tile=1, image_area)`가
+  coords로 자르지 않고 비트맵 전체를 그림(레이어 클립으로만 잘림). 수정: 그리기 작업을 추가하는 동안만
+  `layer->_clip_area`를 막대 영역으로 좁힘(lv_draw.h 문서상 허용된 사용), 원본 위치에 전체 이미지를 그림.
+- 수정 후 캡처 2장: 막대 높이가 소리에 따라 달라지고 피크 캡이 떨어짐 확인. 조용할 때 20k 막대만 높던 것은 20kHz 초과 잡음 →
+  맨 위 대역 상한을 20kHz로 제한. 호스트 테스트 통과.
+- UI 5초 로그에 `spectrum seq/max_band/rms/ref/lit` 진단 줄 추가.

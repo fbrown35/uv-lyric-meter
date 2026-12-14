@@ -3,8 +3,8 @@
 #include "app_settings.h"
 #include "audio_in.h"
 #include "board.h"
-#include "digital_meter.h"
-#include "digital_motion.h"
+#include "cassette.h"
+#include "spectrum_meter.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "music_service.h"
@@ -12,6 +12,13 @@
 #include "ui_font.h"
 #include "vu_motion.h"
 #include "vinyl.h"
+#include "calendar_service.h"
+#include "silence_timer.h"
+#include "sdkconfig.h"
+#include <stdio.h>
+#include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +30,10 @@ static lv_obj_t *recognize_button, *art_tile, *hit_area, *chrome[32];
 static unsigned chrome_count;
 static bool idle_hidden, fading_out, wake_gesture;
 static int64_t last_activity, fade_deadline, ignore_actions_until;
+#define SLEEP_AFTER_US ((int64_t)CONFIG_MUSIC_DISPLAY_SLEEP_AFTER_S * 1000000)
+static bool sleeping;
+static silence_timer_t sleep_silence; // ignores brief noises, unlike the LP timer
+static int64_t sleep_snooze_until, sleep_refresh_at, sleep_clock_at;
 static void chrome_opacity(void *object, int32_t value) {
   lv_obj_set_style_opa(object, value, 0);
 }
@@ -54,14 +65,21 @@ static void activity(lv_event_t *event) {
   if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING ||
       code == LV_EVENT_RELEASED) {
     last_activity = esp_timer_get_time();
+    if (code == LV_EVENT_PRESSED && sleeping) {
+      // Touch wakes the music screen for another sleep period; the waking
+      // touch itself must not trigger a button underneath.
+      sleep_snooze_until = last_activity + SLEEP_AFTER_US;
+      wake_gesture = true;
+      ignore_actions_until = last_activity + 150000;
+    }
     if (code == LV_EVENT_PRESSED)
       wake_chrome();
   }
 }
 static analog_meter_t *analog[2];
-static digital_meter_t *digital[2];
+static spectrum_meter_t *spectrum;
+static cassette_t *cassette;
 static vu_motion_t needle;
-static digital_motion_t leds;
 static app_config_t cfg;
 static bool rebuild;
 static int settings_page;
@@ -76,9 +94,36 @@ static vinyl_t *default_record;
 static bool audio_quiet;
 static int64_t quiet_since;
 static int64_t last_recognized_us;
-static const char *analog_names[] = {"클래식", "호박색", "블랙", "블루",
-                                     "그린"};
-static const char *digital_names[] = {"신호등", "청록", "호박색"};
+static float track_progress = -1; // 0..1 when position and duration are known
+// Auto meter: music is heard but there is no title, artwork or lyrics to show, so
+// the meter screen is displayed without changing the saved screen choice.
+static bool auto_meter, auto_suppressed;
+static int64_t auto_since, music_silent_us = -1;
+static uint32_t auto_track_id;
+static int shown_screen(void) { return auto_meter && !settings_page ? 1 : cfg.screen; }
+static const char *style_names[] = {"아날로그", "디지털", "카세트"};
+// analog_theme packs the analog skin (bits 0-7) and cassette skin (bits 8-15);
+// see app_settings valid().
+static int analog_skin(void) { return cfg.analog_theme & 0xFF; }
+static int cassette_skin(void) { return cfg.analog_theme >> 8; }
+static const char *theme_name(void) {
+  return cfg.style == 1   ? spectrum_meter_theme_name(cfg.digital_theme)
+         : cfg.style == 2 ? cassette_theme_name(cassette_skin())
+                          : analog_meter_theme_name(analog_skin());
+}
+// step: +1 next, -1 previous theme of the current style
+static void cycle_theme(int step) {
+  if (cfg.style == 1) {
+    cfg.digital_theme =
+        (cfg.digital_theme + step + SPECTRUM_METER_THEMES) % SPECTRUM_METER_THEMES;
+  } else if (cfg.style == 2) {
+    int c = (cassette_skin() + step + CASSETTE_THEMES) % CASSETTE_THEMES;
+    cfg.analog_theme = analog_skin() | (c << 8);
+  } else {
+    int a = (analog_skin() + step + ANALOG_METER_THEMES) % ANALOG_METER_THEMES;
+    cfg.analog_theme = a | (cassette_skin() << 8);
+  }
+}
 static const char *screen_names[] = {"전체", "미터", "곡 정보", "가사 집중"};
 static const char *TAG = "music_ui";
 
@@ -118,13 +163,10 @@ static void action(lv_event_t *e) {
   int id = (int)(intptr_t)lv_event_get_user_data(e);
   switch (id) {
   case 1:
-    cfg.style = !cfg.style;
+    cfg.style = (cfg.style + 1) % 3;
     break;
   case 2:
-    if (cfg.style)
-      cfg.digital_theme = (cfg.digital_theme + 1) % 3;
-    else
-      cfg.analog_theme = (cfg.analog_theme + 1) % 5;
+    cycle_theme(1);
     break;
   case 3:
     settings_page = 1;
@@ -143,13 +185,20 @@ static void action(lv_event_t *e) {
     cfg.vu_ref = cfg.vu_ref < 0 ? cfg.vu_ref + 1 : 0;
     break;
   case 8:
-    cfg.lyric_delay_ms =
-        cfg.lyric_delay_ms > -10000 ? cfg.lyric_delay_ms - 100 : -10000;
+  case 9: {
+    // While the WiiM supplies the track its own delay is adjusted; the large
+    // microphone-recognition delay stays untouched.
+    int step = id == 8 ? -100 : 100;
+    if (music_service_wiim_active()) {
+      int d = app_settings_get_wiim_delay() + step;
+      app_settings_set_wiim_delay(d < -10000 ? -10000 : d > 10000 ? 10000 : d);
+      rebuild = true;
+    } else {
+      int d = cfg.lyric_delay_ms + step;
+      cfg.lyric_delay_ms = d < -10000 ? -10000 : d > 10000 ? 10000 : d;
+    }
     break;
-  case 9:
-    cfg.lyric_delay_ms =
-        cfg.lyric_delay_ms < 10000 ? cfg.lyric_delay_ms + 100 : 10000;
-    break;
+  }
   case 10:
     cfg.interval_s = cfg.interval_s > 30 ? cfg.interval_s - 30 : 30;
     break;
@@ -194,6 +243,7 @@ static void action(lv_event_t *e) {
   default:
     if (id >= 100 && id < 104) {
       cfg.screen = id - 100;
+      if (auto_meter) { auto_meter = false; auto_suppressed = true; }
       settings_page = 0;
     } else
       return;
@@ -221,11 +271,11 @@ static void touch(lv_event_t *e) {
   lv_event_code_t code = lv_event_get_code(e);
   if (wake_gesture || esp_timer_get_time() < ignore_actions_until)
     return;
-  bool meter_area = cfg.screen == 1 || (cfg.screen == 0 && p.y < 460);
+  bool meter_area = shown_screen() == 1 || (shown_screen() == 0 && p.y < 460);
   if (code == LV_EVENT_PRESSED)
     press_point = p;
   else if (code == LV_EVENT_DOUBLE_CLICKED && meter_area) {
-    cfg.style = !cfg.style;
+    cfg.style = (cfg.style + 1) % 3;
     save();
     rebuild = true;
   } else if (code == LV_EVENT_LONG_PRESSED) {
@@ -233,14 +283,19 @@ static void touch(lv_event_t *e) {
   } else if (code == LV_EVENT_RELEASED) {
     int dx = p.x - press_point.x, dy = p.y - press_point.y;
     if (abs(dx) > 80 && abs(dx) > abs(dy)) {
-      cfg.screen = (cfg.screen + (dx < 0 ? 1 : 3)) % 4;
+      if (auto_meter) {
+        // swiping away from the automatic meter: go to the neighbour of the
+        // meter screen and stop switching until the next track
+        cfg.screen = (1 + (dx < 0 ? 1 : 3)) % 4;
+        auto_meter = false;
+        auto_suppressed = true;
+      } else {
+        cfg.screen = (cfg.screen + (dx < 0 ? 1 : 3)) % 4;
+      }
       save();
       rebuild = true;
     } else if (meter_area && abs(dy) > 70 && abs(dy) > abs(dx)) {
-      if (cfg.style)
-        cfg.digital_theme = (cfg.digital_theme + (dy < 0 ? 1 : 2)) % 3;
-      else
-        cfg.analog_theme = (cfg.analog_theme + (dy < 0 ? 1 : 4)) % 5;
+      cycle_theme(dy < 0 ? 1 : -1);
       save();
       rebuild = true;
     }
@@ -285,8 +340,12 @@ static void settings(void) {
   label(root, value, 24, 40, 132, 480);
   button("더 민감하게", 550, 116, 240, 6);
   button("덜 민감하게", 820, 116, 240, 7);
-  snprintf(value, sizeof(value), "가사 지연: %+.1f초",
-           cfg.lyric_delay_ms / 1000.0);
+  if (music_service_wiim_active())
+    snprintf(value, sizeof(value), "가사 지연(WiiM): %+.1f초",
+             app_settings_get_wiim_delay() / 1000.0);
+  else
+    snprintf(value, sizeof(value), "가사 지연: %+.1f초",
+             cfg.lyric_delay_ms / 1000.0);
   label(root, value, 24, 40, 224, 480);
   button("-0.1초", 550, 208, 240, 8);
   button("+0.1초", 820, 208, 240, 9);
@@ -336,6 +395,28 @@ static void album(int x, int y, int size) {
              audio_quiet ? "quiet input" : "no artwork");
   }
 }
+// Lyrics focus: box for the current line.
+#define FOCUS_Y 150
+#define FOCUS_W 1200
+#define FOCUS_H 360
+static char focus_text[512];
+// Picks the largest font whose wrapped text fits the focus box, then centres the
+// label vertically in it. Runs only when the line changes (fonts are cached).
+static void fit_focus_line(lv_obj_t *l, const char *text) {
+  static const int sizes[] = {120, 96, 80, 64, 48, 32};
+  const lv_font_t *font = ui_font(32);
+  lv_point_t size = {0, 0};
+  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+    const lv_font_t *f = ui_font(sizes[i]);
+    lv_text_get_size(&size, text, f, 0, 0, FOCUS_W, LV_TEXT_FLAG_NONE);
+    font = f;
+    if (size.y <= FOCUS_H && size.x <= FOCUS_W)
+      break;
+  }
+  lv_obj_set_style_text_font(l, font, 0);
+  int y = FOCUS_Y + (FOCUS_H - size.y) / 2;
+  lv_obj_set_y(l, y < FOCUS_Y ? FOCUS_Y : y);
+}
 static void lyric_label(int index, int x, int y, int width, int size) {
   lyrics_labels[index] = label(root, "", size, x, y, width);
   lv_label_set_long_mode(lyrics_labels[index], LV_LABEL_LONG_DOT);
@@ -346,12 +427,115 @@ static void lyric_label(int index, int x, int y, int width, int size) {
     lv_obj_set_style_text_color(lyrics_labels[index], lv_color_hex(0x7C91A3),
                                 0);
 }
+// Calendar sleep screen: shown after CONFIG_MUSIC_DISPLAY_SLEEP_AFTER_S of
+// silence, left again as soon as sound returns (or on touch).
+static lv_obj_t *clock_label, *date_label, *agenda;
+static uint32_t agenda_generation = UINT32_MAX;
+static int agenda_state = -1;
+static void sleep_clock(void) {
+  time_t now = time(NULL);
+  struct tm t;
+  localtime_r(&now, &t);
+  static const char *days[] = {"일", "월", "화", "수", "목", "금", "토"};
+  char text[64];
+  if (t.tm_year + 1900 < 2025) { // SNTP not ready yet
+    set_text(clock_label, "--:--");
+    set_text(date_label, "시간 동기화 중…");
+    return;
+  }
+  snprintf(text, sizeof(text), "%02d:%02d", t.tm_hour, t.tm_min);
+  set_text(clock_label, text);
+  snprintf(text, sizeof(text), "%d월 %d일 %s요일", t.tm_mon + 1, t.tm_mday,
+           days[t.tm_wday]);
+  set_text(date_label, text);
+}
+static void sleep_agenda(void) {
+  calendar_today_t cal;
+  calendar_service_get(&cal);
+  time_t now = time(NULL);
+  bool stale = cal.loaded && (now < cal.day_start || now >= cal.day_start + 86400);
+  int state = !cal.configured ? 0 : !cal.loaded ? 1 : stale ? 2 : 3;
+  if (state == agenda_state && cal.generation == agenda_generation)
+    return;
+  agenda_state = state;
+  agenda_generation = cal.generation;
+  if (stale)
+    calendar_service_refresh(); // the day changed while sleeping
+  lv_obj_clean(agenda);
+  lv_obj_t *head = label(agenda, "오늘 일정", 32, 0, 0, 640);
+  lv_obj_set_style_text_color(head, lv_color_hex(0x8FA3B8), 0);
+  if (state < 3 || cal.count == 0) {
+    lv_obj_t *l = label(agenda,
+                        state == 0   ? "캘린더가 설정되지 않았어요"
+                        : state != 3 ? "일정을 불러오는 중…"
+                                     : "오늘 남은 일정이 없어요",
+                        24, 0, 60, 640);
+    lv_obj_set_style_text_color(l, lv_color_hex(0x6F8296), 0);
+    return;
+  }
+  int y = 60;
+  for (int i = 0; i < cal.count && y < 600; i++, y += 56) {
+    const ical_event_t *e = &cal.events[i];
+    char when[32];
+    if (e->all_day) {
+      snprintf(when, sizeof(when), "종일");
+    } else {
+      time_t start = (time_t)e->start;
+      struct tm t;
+      localtime_r(&start, &t);
+      if (e->start < cal.day_start)
+        snprintf(when, sizeof(when), "어제부터");
+      else
+        snprintf(when, sizeof(when), "%02d:%02d", t.tm_hour, t.tm_min);
+    }
+    lv_obj_t *w = label(agenda, when, 24, 0, y, 130);
+    lv_obj_set_style_text_color(w, lv_color_hex(0xE0B060), 0);
+    lv_obj_t *s = label(agenda, e->summary[0] ? e->summary : "(제목 없음)", 24,
+                        140, y, 500);
+    lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(s, 34);
+  }
+  if (cal.truncated || y >= 600)
+    label(agenda, "…", 24, 140, y, 500);
+}
+static void build_sleep(void) {
+  clock_label = label(root, "", 120, 80, 220, 520);
+  date_label = label(root, "", 32, 80, 380, 520);
+  lv_obj_set_style_text_color(date_label, lv_color_hex(0x8FA3B8), 0);
+  agenda = lv_obj_create(root);
+  lv_obj_remove_style_all(agenda);
+  lv_obj_set_pos(agenda, 600, 110);
+  lv_obj_set_size(agenda, 640, 640);
+  lv_obj_clear_flag(agenda, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+  agenda_state = -1;
+  sleep_clock();
+  sleep_agenda();
+}
+// Average colour of the current album art (RGB888), sampled on a coarse grid.
+static uint32_t artwork_average(void) {
+  if (!artwork.pixels)
+    return 0;
+  unsigned red = 0, green = 0, blue = 0, count = 0;
+  const uint16_t *pixels = (const uint16_t *)artwork.pixels;
+  size_t total = (size_t)artwork.width * artwork.height;
+  size_t step = total / 64 ? total / 64 : 1;
+  for (size_t i = 0; i < total; i += step) {
+    uint16_t color =
+        pixels[(i / artwork.width) * (artwork.stride / 2) + (i % artwork.width)];
+    red += ((color >> 11) & 31) * 255 / 31;
+    green += ((color >> 5) & 63) * 255 / 63;
+    blue += (color & 31) * 255 / 31;
+    count++;
+  }
+  return ((red / count) << 16) | ((green / count) << 8) | (blue / count);
+}
 static void build(void) {
   if (root)
     lv_obj_delete(root);
   default_record = NULL;
   memset(analog, 0, sizeof(analog));
-  memset(digital, 0, sizeof(digital));
+  spectrum = NULL;
+  cassette = NULL;
   memset(lyrics_labels, 0, sizeof(lyrics_labels));
   title_label = artist_label = album_label = status_label = art_image = NULL;
   previous_line = -999;
@@ -362,7 +546,12 @@ static void build(void) {
   lv_obj_set_style_text_font(root, ui_font(24), 0);
   lv_obj_set_size(root, 1280, 800);
   lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
-  if (cfg.screen == 3 && !settings_page) {
+  clock_label = date_label = agenda = NULL;
+  if (sleeping) {
+    build_sleep();
+    return;
+  }
+  if (shown_screen() == 3 && !settings_page) {
     uint32_t base = 0x163344;
     if (artwork.pixels) {
       unsigned red = 0, green = 0, blue = 0, count = 0;
@@ -395,55 +584,65 @@ static void build(void) {
     settings();
     return;
   }
-  label(root, screen_names[cfg.screen], 32, 32, 25, 220);
+  label(root, auto_meter ? "미터 (자동)" : screen_names[cfg.screen], 32, 32, 25, 220);
   status_label = label(root, "연결 확인 중…", 24, 270, 33, 330);
   lv_label_set_long_mode(status_label, LV_LABEL_LONG_DOT);
   recognize_button = button("다시 인식", 620, 20, 170, 5);
   lv_obj_set_style_bg_color(recognize_button, lv_color_hex(0x24786E), 0);
-  button(cfg.style ? "디지털" : "아날로그", 810, 20, 140, 1);
-  button(cfg.style ? digital_names[cfg.digital_theme]
-                   : analog_names[cfg.analog_theme],
-         970, 20, 140, 2);
+  button(style_names[cfg.style], 810, 20, 140, 1);
+  button(theme_name(), 970, 20, 140, 2);
   button("설정", 1130, 20, 118, 3);
-  if (cfg.screen < 2) {
-    int h = cfg.screen == 0 ? 320 : 470;
-    for (int i = 0; i < 2; i++) {
-      if (cfg.style) {
-        int dh = cfg.screen == 0 ? 148 : 228;
-        digital[i] = digital_meter_create(root, 1168, dh, cfg.digital_theme,
-                                          i ? "R" : "L");
-        if (digital[i])
-          lv_obj_set_pos(digital_meter_object(digital[i]), 56,
-                         110 + i * (dh + 20));
-      } else {
-        analog[i] =
-            analog_meter_create(root, 592, h, i ? "R" : "L", cfg.analog_theme);
+  if (shown_screen() < 2) {
+    // Meter area: y 100..470 on the full screen, 100..720 on the meter screen.
+    int h = shown_screen() == 0 ? 365 : 620;
+    if (cfg.style == 1) {
+      spectrum = spectrum_meter_create(root, 1216, h, cfg.digital_theme);
+      if (spectrum)
+        lv_obj_set_pos(spectrum_meter_object(spectrum), 32, 102);
+    } else if (cfg.style == 2) {
+      cassette = cassette_create(root, 1216, h, cassette_skin());
+      if (cassette) {
+        lv_obj_set_pos(cassette_object(cassette), 32, 102);
+        cassette_set_tint(cassette, artwork.pixels ? artwork_average() : 0);
+      }
+    } else if (analog_meter_is_single(analog_skin())) {
+      analog[0] = analog_meter_create(root, 1216, h, "", analog_skin());
+      if (analog[0])
+        lv_obj_set_pos(analog_meter_object(analog[0]), 32, 102);
+    } else {
+      for (int i = 0; i < 2; i++) {
+        analog[i] = analog_meter_create(root, 600, h, i ? "R" : "L", analog_skin());
         if (analog[i])
-          lv_obj_set_pos(analog_meter_object(analog[i]), 32 + i * 624, 110);
+          lv_obj_set_pos(analog_meter_object(analog[i]), 32 + i * 616, 102);
       }
     }
   }
-  if (cfg.screen == 0) {
+  if (shown_screen() == 0) {
     album(32, 482, 200);
     title_label = label(root, "음악을 듣는 중…", 32, 270, 482, 960);
     artist_label = label(root, "", 24, 270, 535, 960);
     lyric_label(3, 270, 592, 950, 32);
     lyric_label(4, 270, 650, 950, 24);
-  } else if (cfg.screen == 2) {
+  } else if (shown_screen() == 2) {
     album(32, 120, 360);
     title_label = label(root, "음악을 듣는 중…", 32, 32, 505, 450);
     artist_label = label(root, "", 24, 32, 565, 450);
     album_label = label(root, "", 24, 32, 615, 450);
     for (int i = 0; i < 7; i++)
       lyric_label(i, 520, 130 + i * 76, 700, i == 3 ? 32 : 24);
-  } else if (cfg.screen == 3) {
-    lyric_label(2, 60, 230, 1160, 32);
-    lyric_label(3, 60, 330, 1160, 48);
-    lyric_label(4, 60, 460, 1160, 32);
+  } else if (shown_screen() == 3) {
+    // The current line gets the largest font that fits FOCUS_W x FOCUS_H
+    // (chosen per line in fit_focus_line); neighbours stay small above/below.
+    lyric_label(2, 60, FOCUS_Y - 62, 1160, 32);
+    lyric_label(3, 40, FOCUS_Y, FOCUS_W, 48);
+    lyric_label(4, 60, FOCUS_Y + FOCUS_H + 14, 1160, 32);
     for (int i = 2; i <= 4; i++)
       lv_obj_set_style_text_align(lyrics_labels[i], LV_TEXT_ALIGN_CENTER, 0);
-    album(32, 540, 180);
-    title_label = label(root, "음악을 듣는 중…", 24, 244, 616, 990);
+    lv_label_set_long_mode(lyrics_labels[3], LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(lyrics_labels[3], LV_SIZE_CONTENT);
+    focus_text[0] = 0;
+    album(32, 590, 130);
+    title_label = label(root, "음악을 듣는 중…", 24, 184, 640, 1050);
   }
   if (title_label)
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
@@ -462,9 +661,11 @@ static void build(void) {
     lv_obj_t *child = lv_obj_get_child(root, n);
     bool keep = child == title_label || child == art_tile || child == hit_area;
     for (int i = 0; i < 2; i++)
-      if (child == analog_meter_object(analog[i]) ||
-          child == digital_meter_object(digital[i]))
+      if (analog[i] && child == analog_meter_object(analog[i]))
         keep = true;
+    if ((spectrum && child == spectrum_meter_object(spectrum)) ||
+        (cassette && child == cassette_object(cassette)))
+      keep = true;
     for (int i = 0; i < 7; i++)
       if (child == lyrics_labels[i])
         keep = true;
@@ -477,7 +678,7 @@ static void build(void) {
     }
   }
   ESP_LOGI(TAG, "screen=%d style=%d theme=%d", cfg.screen, cfg.style,
-           cfg.style ? cfg.digital_theme : cfg.analog_theme);
+           cfg.style == 1 ? cfg.digital_theme : cfg.analog_theme);
 }
 static void translate_y(void *obj, int32_t y) {
   lv_obj_set_style_translate_y(obj, y, 0);
@@ -521,6 +722,49 @@ static void update_text(void) {
   set_text(status_label, status);
   set_text(title_label,
            snapshot.has_track ? snapshot.title : "음악을 듣는 중…");
+  track_progress = snapshot.has_track && snapshot.duration_ms > 0
+                       ? (float)snapshot.position_ms / snapshot.duration_ms
+                       : -1;
+  if (track_progress > 1)
+    track_progress = 1;
+  {
+    bool lyrics = false;
+    for (int i = 0; i < 7 && !lyrics; i++)
+      lyrics = snapshot.lines[i][0] != 0;
+    bool info = snapshot.has_track || artwork.pixels || lyrics;
+    bool music = music_silent_us == 0; // silence timer: sustained sound
+    int64_t now = esp_timer_get_time();
+    if (snapshot.track_id != auto_track_id || !music) {
+      auto_track_id = snapshot.track_id;
+      auto_suppressed = false;
+    }
+    bool want = music && !info && !auto_suppressed && cfg.screen != 1 && !sleeping;
+    if (!want) {
+      auto_since = 0;
+      if (auto_meter) {
+        auto_meter = false;
+        rebuild = true;
+        ESP_LOGI(TAG, "Auto meter off: %s", info ? "track info arrived" : "no music");
+      }
+    } else if (!auto_meter) {
+      if (!auto_since)
+        auto_since = now;
+      else if (now - auto_since >= 3000000) {
+        auto_meter = true;
+        rebuild = true;
+        ESP_LOGI(TAG, "Auto meter on: music without title, artwork or lyrics");
+      }
+    }
+  }
+  if (cassette) {
+    char line[400];
+    snprintf(line, sizeof(line), "%s%s%s",
+             snapshot.has_track ? snapshot.title : "음악을 듣는 중…",
+             snapshot.artist[0] ? "  ·  " : "", snapshot.artist);
+    char rate[24];
+    snprintf(rate, sizeof(rate), "PCM %ukHz", (unsigned)(audio_in_sample_rate() / 1000));
+    cassette_set_text(cassette, rate, line);
+  }
   char artist[512];
   snprintf(artist, sizeof(artist), "%s%s%s", snapshot.artist,
            snapshot.album[0] ? " · " : "", snapshot.album);
@@ -542,9 +786,15 @@ static void update_text(void) {
                                         : "가사 정보 없음")
                      : "음악을 듣는 중…";
       }
+      if (i == 3 && shown_screen() == 3) {
+        if (strcmp(focus_text, text) != 0) {
+          strlcpy(focus_text, text, sizeof(focus_text));
+          fit_focus_line(lyrics_labels[3], text);
+        }
+      }
       set_text(lyrics_labels[i], text);
     }
-  if (snapshot.line_index != previous_line && cfg.screen == 3 &&
+  if (snapshot.line_index != previous_line && shown_screen() == 3 &&
       lyrics_labels[3]) {
     lv_anim_t a;
     lv_anim_init(&a);
@@ -556,8 +806,33 @@ static void update_text(void) {
   }
   previous_line = snapshot.line_index;
 }
+// Diagnostics: dumps the screen at 1/4 scale (320x200 RGB565) over the console
+// as "SHOT <row> <hex>" lines; tools/screenshot.py turns it into a PNG.
+static void dump_screenshot(void) {
+  lv_draw_buf_t *shot = lv_snapshot_take(lv_screen_active(), LV_COLOR_FORMAT_RGB565);
+  if (!shot) {
+    ESP_LOGE(TAG, "SHOT failed: no memory");
+    return;
+  }
+  int w = shot->header.w, h = shot->header.h, stride = shot->header.stride;
+  printf("SHOT_BEGIN %d %d\n", w / 4, h / 4);
+  static char line[320 * 4 + 32];
+  for (int y = 0; y < h; y += 4) {
+    const uint16_t *row = (const uint16_t *)(shot->data + (size_t)y * stride);
+    int n = snprintf(line, sizeof(line), "SHOT %d ", y / 4);
+    for (int x = 0; x < w && n + 5 < (int)sizeof(line); x += 4)
+      n += snprintf(line + n, sizeof(line) - n, "%04x", row[x]);
+    printf("%s\n", line);
+    if ((y & 31) == 0)
+      vTaskDelay(1); // let the console drain and keep the watchdog fed
+  }
+  printf("SHOT_END\n");
+  lv_draw_buf_destroy(shot);
+}
 static void frame(lv_timer_t *t) {
   (void)t;
+  if (music_service_take_screenshot_request())
+    dump_screenshot();
   if (rebuild) {
     rebuild = false;
     build();
@@ -573,8 +848,40 @@ static void frame(lv_timer_t *t) {
   bool quiet = quiet_since && now - quiet_since >= 10000000;
   if (quiet != audio_quiet) {
     audio_quiet = quiet;
-    if (artwork.pixels && !settings_page && cfg.screen != 1)
+    if (artwork.pixels && !settings_page && shown_screen() != 1)
       rebuild = true;
+  }
+  int64_t silent_us = silence_timer_step(
+      &sleep_silence, now,
+      audio.block_count && audio.level.rms_dbfs >= -55);
+  music_silent_us = silent_us;
+  bool want_sleep = !settings_page && silent_us >= SLEEP_AFTER_US &&
+                    now >= sleep_snooze_until;
+  if (want_sleep != sleeping) {
+    sleeping = want_sleep;
+    rebuild = true;
+    if (sleeping) {
+      calendar_service_refresh();
+      sleep_refresh_at = now + 15LL * 60 * 1000000;
+      // Dim while nobody is listening; restored from settings on wake.
+      board_backlight_set(cfg.brightness > 30 ? 30 : cfg.brightness);
+    } else {
+      board_backlight_set(cfg.brightness);
+    }
+    ESP_LOGI(TAG, "SLEEP %s", sleeping ? "enter: silence, calendar screen"
+                                       : "exit: sound or touch");
+  }
+  if (sleeping && !rebuild) {
+    if (now >= sleep_refresh_at) {
+      sleep_refresh_at = now + 15LL * 60 * 1000000;
+      calendar_service_refresh();
+    }
+    if (now >= sleep_clock_at) {
+      sleep_clock_at = now + 1000000;
+      sleep_clock();
+      sleep_agenda();
+    }
+    return; // no meters, lyrics or artwork while sleeping
   }
   vinyl_update(default_record, now);
   float dt = (now - last_frame) / 1000000.0f;
@@ -601,15 +908,19 @@ static void frame(lv_timer_t *t) {
       lv_obj_add_flag(chrome[i], LV_OBJ_FLAG_HIDDEN);
     fading_out = false;
   }
-  if (!settings_page && cfg.screen < 2) {
+  if (!settings_page && shown_screen() < 2) {
     audio_in_status_t st = audio;
     float amplitude = vu_motion_step(
         &needle, vu_motion_target(st.level.rms_dbfs, cfg.vu_ref), dt);
-    digital_motion_step(&leds, st.level.peak_dbfs - cfg.vu_ref, dt);
-    for (int i = 0; i < 2; i++) {
-      if (cfg.style)
-        digital_meter_update(digital[i], leds.level_db, leds.peak_db);
-      else
+    if (spectrum) {
+      // Single microphone: both L/R strips show the same level.
+      float lr[2] = {st.level.rms_dbfs, st.level.rms_dbfs};
+      spectrum_meter_update(spectrum, st.spectrum_db, lr, cfg.vu_ref, dt);
+    } else if (cassette) {
+      cassette_update(cassette, track_progress, st.level.rms_dbfs >= -55,
+                      st.level.rms_dbfs, cfg.vu_ref, dt);
+    } else {
+      for (int i = 0; i < 2; i++)
         analog_meter_update(analog[i], amplitude, st.level.peak_dbfs >= -0.5f);
     }
   }
@@ -657,8 +968,17 @@ static void frame(lv_timer_t *t) {
   updates++;
   if (now - report_time >= 5000000) {
     float seconds = (now - report_time) / 1000000.0f;
-    ESP_LOGI(TAG, "render %.1f fps, updates %.1f Hz", rendered / seconds,
-             updates / seconds);
+    ESP_LOGI(TAG, "render %.1f fps, updates %.1f Hz, silent %llds", rendered / seconds,
+             updates / seconds, (long long)(silence_timer_step(&sleep_silence, now, false) / 1000000));
+    if (spectrum) {
+      audio_in_status_t st = audio_in_status();
+      float mx = -999;
+      for (int b = 0; b < SPECTRUM_BANDS; b++)
+        if (st.spectrum_db[b] > mx) mx = st.spectrum_db[b];
+      ESP_LOGI(TAG, "spectrum seq=%u max_band=%.1f dB rms=%.1f ref=%d lit=%d",
+               (unsigned)st.spectrum_seq, mx, st.level.rms_dbfs, cfg.vu_ref,
+               spectrum_meter_debug_lit(spectrum));
+    }
     report_time = now;
     rendered = updates = 0;
   }
@@ -669,13 +989,13 @@ static void render_done(lv_event_t *e) {
 }
 void music_ui_start(lv_display_t *display) {
   ui_font_init();
-  digital_motion_init(&leds);
   cfg = app_settings_get();
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0C121A), 0);
   lv_obj_set_style_pad_all(lv_screen_active(), 0, 0);
   lv_obj_clear_flag(lv_screen_active(), LV_OBJ_FLAG_SCROLLABLE);
   build();
   last_activity = esp_timer_get_time();
+  silence_timer_init(&sleep_silence, 1000000.0f, 0.6f);
   for (lv_indev_t *input = lv_indev_get_next(NULL); input;
        input = lv_indev_get_next(input)) {
     if (lv_indev_get_display(input) == display)

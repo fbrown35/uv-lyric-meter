@@ -18,3 +18,10 @@ GPL 조건(소스 공개 등)을 따라야 합니다. 개인 사용에는 문제
 - 설치/검증: `tools/build_font.py`에 공식 ZIP 전달(fonttools 필요). Regular400/static TrueType 및 한글 완성형11,172자 포함 검사.
 - UI14/24/32/48px 공통 적용. 글꼴에 없는 LVGL 아이콘만 기존 Montserrat 보조 폰트 사용.
 - 전체 문자 매핑14,336개이며 모든 언어/모든 한자를 포함하는 것은 아님.
+
+## LVGL 포트 추가 수정 (2026-11-26)
+
+- LVGL9 DSI cache-safe 경로에서 완료 ISR은 내부 RAM context/세마포어만 사용. LVGL/PSRAM 접근은 task의 flush-wait callback으로 이동.
+- DSI callback 등록 오류를 무시하지 않고 실패 반환. LCD_DSI_ISR_CACHE_SAFE와 내부 DMA 메모리 정책에 맞춰 context를 내부 RAM에 할당.
+| `music_service/certs/linkplay_client.{crt,key}` | LinkPlay 공용 mTLS 클라이언트 인증서(python-linkplay `consts.py`의 `MTLS_CERTIFICATE_CONTENTS`, Home Assistant/pywiim도 같은 값 사용). WiiM HTTP API 접속용 공개 값이며 비밀이 아님 | MIT (Velleman Group nv, python-linkplay) |
+| `music_service/certs/wiim_server.pem` | 사용자 WiiM Ultra가 제시한 LinkPlay 자체 서명 서버 인증서(2028-11-11 만료). 고정(pinning)해서 검증 | 기기 공개 인증서 |
